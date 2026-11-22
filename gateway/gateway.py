@@ -42,6 +42,7 @@ RUN_PROMPTS = os.environ.get("RUN_PROMPTS", "1") != "0"    # keep prompt and res
 RUN_PROMPT_MAX = int(os.environ.get("RUN_PROMPT_MAX", "32768"))   # characters kept per field
 RUN_KEEP_DAYS = int(os.environ.get("RUN_KEEP_DAYS", "90"))
 # Only inference endpoints take the GPU lane. /v1/models and everything else pass straight through.
+EMBED_PATHS = ("/api/embed", "/api/embeddings", "/v1/embeddings")
 GPU = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
        "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses")
 
@@ -598,8 +599,9 @@ class H(BaseHTTPRequestHandler):
         return f, finish
 
     def _embed(self, body):
-        """Ollama /api/embed -> llama.cpp /v1/embeddings -> Ollama shape. Runs outside the GPU lane:
-        the embedding server is its own process, so it does not queue behind a long chat job."""
+        """Ollama /api/embed, Ollama /api/embeddings and OpenAI /v1/embeddings all land on the one
+        llama.cpp embedding server, each answered in its own shape. Runs outside the GPU lane: the
+        embedding server is its own process, so it does not queue behind a long chat job."""
         try:
             d = json.loads(body or b"{}")
         except Exception:
@@ -628,9 +630,18 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError(f"empty data: {raw[:120]!r}")
         except Exception as e:
             return self._send_json(502, {"error": f"gateway: bad embed reply: {e}"})
-        record({"ts": t0, "model": model, "backend": "llama-embed", "path": "/api/embed", "prio": "batch",
+        tokens = (j.get("usage") or {}).get("prompt_tokens")
+        record({"ts": t0, "model": model, "backend": "llama-embed", "path": self.path, "prio": "batch",
                 "wait_s": 0, "run_s": round(time.time() - t0, 2), "result": "ok", "retries": 0,
-                "status": r.status, "tokens_in": j.get("usage", {}).get("prompt_tokens")})
+                "status": r.status, "tokens_in": tokens})
+        if self.path == "/v1/embeddings":
+            return self._send_json(200, {"object": "list", "model": model,
+                                         "data": [{"object": "embedding", "index": i, "embedding": v}
+                                                  for i, v in enumerate(vecs)],
+                                         "usage": {"prompt_tokens": tokens or 0,
+                                                   "total_tokens": tokens or 0}})
+        if self.path == "/api/embeddings":
+            return self._send_json(200, {"embedding": vecs[0]})
         return self._send_json(200, {"model": model, "embeddings": vecs})
 
     def _models(self):
@@ -721,7 +732,7 @@ class H(BaseHTTPRequestHandler):
                     "last_model": last_model, "recent": list(history), **stats})
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else None
-        if self.path == "/api/embed" and EMBED.hostname and EMBED_ROUTES:
+        if self.path in EMBED_PATHS and EMBED.hostname and EMBED_ROUTES:
             return self._embed(body)
         hdr = self._fwd_headers()
         if body is not None: hdr["Content-Length"] = str(len(body))

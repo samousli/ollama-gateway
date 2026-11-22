@@ -350,6 +350,24 @@ class LlamaRouteCase(unittest.TestCase):
         self.assertEqual(d["model"], "embeddinggemma")
         self.assertEqual(d["embeddings"], [[0.1, 0.2, 0.3]])
 
+    def _embed_path(self, path, payload=(b'{"model": "embeddinggemma", "input": "hello"}')):
+        t0 = time.time()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.gw_port}{path}", data=payload,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r), time.time() - t0
+
+    def test_openai_embedding_path_answers_in_openai_shape(self):
+        d, secs = self._embed_path("/v1/embeddings")
+        self.assertEqual(d["object"], "list")
+        self.assertEqual(d["data"][0]["embedding"], [0.1, 0.2, 0.3])
+        self.assertLess(secs, 5, "an embedding request must not wait on the chat model")
+
+    def test_legacy_ollama_embedding_path_returns_one_vector(self):
+        d, secs = self._embed_path("/api/embeddings")
+        self.assertEqual(d["embedding"], [0.1, 0.2, 0.3])
+        self.assertLess(secs, 5, "an embedding request must not wait on the chat model")
+
     def test_status_page_and_json(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.gw_port}/", timeout=10) as r:
             html = r.read().decode()
