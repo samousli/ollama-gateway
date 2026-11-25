@@ -268,10 +268,34 @@ def wants_stream(path, body):
     return bool(body.get("stream", default)) if isinstance(body, dict) else False
 
 
+def _images_as_openai_parts(messages):
+    """Ollama carries images as bare base64 strings on the message. llama.cpp's
+    OpenAI endpoint only reads image_url content parts, so a vision request
+    through this gateway needs the conversion; mtmd sniffs the bytes, so one
+    fixed mime type is enough."""
+    if not isinstance(messages, list):
+        return messages                      # malformed body: let the backend reject it
+    out = []
+    for m in messages:
+        blocks = m.get("images") if isinstance(m, dict) else None
+        if not isinstance(blocks, list) or not blocks or not all(isinstance(b, str) for b in blocks):
+            out.append(m)
+            continue
+        m = {k: v for k, v in m.items() if k != "images"}
+        parts = [{"type": "image_url",
+                  "image_url": {"url": "data:image/png;base64," + b}} for b in blocks]
+        parts.append({"type": "text", "text": m.get("content") or ""})
+        m["content"] = parts
+        out.append(m)
+    return out
+
+
 def to_openai(body, stream):
     """Ollama /api/chat body -> llama.cpp /v1/chat/completions body."""
     o = body.get("options") or {}
-    out = {"model": ROUTES[body.get("model")], "messages": body.get("messages") or [], "stream": stream}
+    out = {"model": ROUTES[body.get("model")],
+           "messages": _images_as_openai_parts(body.get("messages") or []),
+           "stream": stream}
     for src, dst in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
                      ("min_p", "min_p"), ("seed", "seed"), ("num_predict", "max_tokens"),
                      ("stop", "stop"), ("repeat_penalty", "repeat_penalty"), ("presence_penalty", "presence_penalty"),
