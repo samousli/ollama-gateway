@@ -78,22 +78,33 @@ The shortest path is a llama.cpp router and the gateway in one compose file. Put
 services:
   gateway:
     build: https://github.com/samousli/ollama-gateway.git
-    ports: ["11435:11435"]
+    container_name: ollama-gateway
+    restart: unless-stopped
+    ports:
+      - '11435:11435'
     environment:
-      LLAMA_UPSTREAM: http://llama:8080
-      LLAMA_ROUTES: qwen3:30b=qwen3-30b-a3b   # Ollama name your apps use = llama.cpp model id
-      RUN_DB: /data/runs.db
-    volumes: ["./data:/data"]
+      - LLAMA_UPSTREAM: http://llama:8080
+      - LLAMA_ROUTES: qwen3:30b=qwen3-30b-a3b   # Ollama name your apps use = llama.cpp model id
+      - RUN_DB: /data/runs.db
+    volumes:
+      - ./data:/data
+    security_opt:
+      - no-new-privileges:true
 
   llama:
     image: ghcr.io/ggml-org/llama.cpp:server-cuda   # pin a build tag, e.g. server-cuda-b6xxx
+    container_name: llama
     command: ["--models-dir", "/models", "--models-preset", "/models/preset.ini",
               "--models-max", "1", "--host", "0.0.0.0", "--port", "8080"]
-    volumes: ["./models:/models:ro"]
+    volumes:
+      - ./models:/models:ro
+    restart: unless-stopped
     deploy:
       resources:
         reservations:
           devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+    security_opt:
+      - no-new-privileges:true
 ```
 
 Then point your apps at `http://<host>:11435` where they had `:11434`, and open the same address in
