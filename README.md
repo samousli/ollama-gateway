@@ -83,9 +83,9 @@ services:
     ports:
       - '11435:11435'
     environment:
-      - LLAMA_UPSTREAM: http://llama:8080
-      - LLAMA_ROUTES: qwen3:30b=qwen3-30b-a3b   # Ollama name your apps use = llama.cpp model id
-      - RUN_DB: /data/runs.db
+      LLAMA_UPSTREAM: http://llama:8080
+      LLAMA_ROUTES: qwen3:30b=qwen3-30b-a3b   # Ollama name your apps use = llama.cpp model id
+      RUN_DB: /data/runs.db
     volumes:
       - ./data:/data
     security_opt:
