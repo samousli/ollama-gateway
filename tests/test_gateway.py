@@ -44,6 +44,7 @@ def free_port():
 
 class GatewayCase(unittest.TestCase):
     ENV = {}
+    STDOUT = subprocess.DEVNULL
     @classmethod
     def setUpClass(cls):
         cls.up_port, cls.gw_port = free_port(), free_port()
@@ -51,7 +52,7 @@ class GatewayCase(unittest.TestCase):
         threading.Thread(target=cls.up.serve_forever, daemon=True).start()
         cls.gw = subprocess.Popen([sys.executable, os.path.join(ROOT, "gateway", "gateway.py")],
                                   env={**os.environ, "UPSTREAM": f"http://127.0.0.1:{cls.up_port}", "PORT": str(cls.gw_port), "RECOVER_WAIT": "10", **cls.ENV},
-                                  stdout=subprocess.DEVNULL)
+                                  stdout=cls.STDOUT)
         for _ in range(50):
             try: urllib.request.urlopen(f"http://127.0.0.1:{cls.gw_port}/_queue", timeout=1); break
             except Exception: time.sleep(0.1)
@@ -187,6 +188,24 @@ class FakeLlama(BaseHTTPRequestHandler):
         b = json.dumps(obj).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+class StdoutLog(GatewayCase):
+    """Each served job is one JSON line on stdout, so `docker logs` shows the traffic without RUN_DB."""
+    STDOUT = tempfile.TemporaryFile()
+    def lines(self):
+        time.sleep(0.3); self.STDOUT.seek(0)
+        return [json.loads(l) for l in self.STDOUT.read().splitlines() if l.startswith(b"{")]
+    def test_job_lands_on_stdout(self):
+        self.post("A", tag="logged", chunks=2)
+        runs = [l for l in self.lines() if l.get("kind") == "run"]
+        self.assertTrue(any(l["model"] == "A" and l["path"] == "/api/chat" and l["status"] == 200 for l in runs), runs)
+
+class StdoutLogOff(StdoutLog):
+    ENV = {"LOG_STDOUT": "0"}
+    STDOUT = tempfile.TemporaryFile()
+    def test_job_lands_on_stdout(self):
+        self.post("A", tag="quiet", chunks=2)
+        self.assertEqual(self.lines(), [])
 
 
 class LlamaRouteCase(unittest.TestCase):

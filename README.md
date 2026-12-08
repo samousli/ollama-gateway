@@ -267,6 +267,7 @@ and show returns a minimal entry for a routed model; other Ollama paths answer 5
 | `JOB_TIMEOUT` | `900` | upstream deadline per job, in seconds |
 | `QUEUE_TIMEOUT` | `3600` | longest a job may wait in the queue before a 503 |
 | `RUN_DB` | empty | sqlite file for run data; empty turns recording off |
+| `LOG_STDOUT` | `1` | print each job and gateway event as one JSON line on stdout; `0` turns it off |
 | `RUN_PROMPTS` | `1` | store prompt and response text; `0` keeps only the numbers |
 | `RUN_PROMPT_MAX` | `32768` | characters kept per text field |
 | `RUN_KEEP_DAYS` | `90` | rows older than this are pruned |

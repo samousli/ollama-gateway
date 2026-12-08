@@ -41,6 +41,7 @@ RUN_DB = os.environ.get("RUN_DB", "")                     # sqlite file for run 
 RUN_PROMPTS = os.environ.get("RUN_PROMPTS", "1") != "0"    # keep prompt and response text next to each row
 RUN_PROMPT_MAX = int(os.environ.get("RUN_PROMPT_MAX", "32768"))   # characters kept per field
 RUN_KEEP_DAYS = int(os.environ.get("RUN_KEEP_DAYS", "90"))
+LOG_STDOUT = os.environ.get("LOG_STDOUT", "1") != "0"     # one JSON line per job and event, for `docker logs`
 # Only inference endpoints take the GPU lane. /v1/models and everything else pass straight through.
 EMBED_PATHS = ("/api/embed", "/api/embeddings", "/v1/embeddings")
 GPU = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -90,8 +91,18 @@ def run_db():
         return _db
 
 
+def log_line(kind, d):
+    """The same facts as the run DB, minus prompt text, as one JSON line on stdout."""
+    if LOG_STDOUT:
+        try:
+            print(json.dumps({"kind": kind, **d}, default=str), flush=True)
+        except Exception:
+            pass
+
+
 def record(row):
     """Never raises: logging must not fail a request."""
+    log_line("run", {c: row.get(c) for c in COLS})
     db = run_db()
     if db is None:
         return
@@ -143,6 +154,7 @@ def save_call(run_id, prompt, response=None, meta=None):
 
 def event(kind, **detail):
     """Session log: what the gateway itself did, as opposed to what it served."""
+    log_line(kind, {"ts": time.time(), **detail})
     db = run_db()
     if db is None:
         return
