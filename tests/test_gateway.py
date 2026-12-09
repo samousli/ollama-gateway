@@ -138,6 +138,20 @@ SEEN = {}
 
 
 LOADING = {"left": 0}
+UNLOADS = []
+# last message content -> (non-streamed message, streamed deltas, finish reason)
+SCRIPTED = {
+    "toolcall": ({"role": "assistant", "content": None, "tool_calls": [
+                     {"id": "x1", "type": "function",
+                      "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
+                 [{"tool_calls": [{"index": 0, "id": "x1", "type": "function",
+                                   "function": {"name": "get_weather", "arguments": '{"city": '}}]},
+                  {"tool_calls": [{"index": 0, "function": {"arguments": '"Paris"}'}}]}],
+                 "tool_calls"),
+    "reasoning": ({"role": "assistant", "content": "4", "reasoning_content": "2+2 is 4"},
+                  [{"reasoning_content": "2+2 "}, {"reasoning_content": "is 4"}, {"content": "4"}],
+                  "stop"),
+}
 
 
 class FakeLlama(BaseHTTPRequestHandler):
@@ -151,6 +165,9 @@ class FakeLlama(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if self.path == "/models/unload":
+            UNLOADS.append(body)
+            return self._json(200, {"success": True})
         SEEN["body"] = body
         SEEN["path"] = self.path
         if self.path.endswith("/embeddings"):
@@ -159,6 +176,20 @@ class FakeLlama(BaseHTTPRequestHandler):
             LOADING["left"] -= 1                    # llama-server's answer while it reads a GGUF from disk
             return self._json(503, {"error": {"code": 503, "message": "Loading model", "type": "unavailable_error"}})
         first = (body.get("messages") or [{}])[-1].get("content")
+        if first in SCRIPTED:
+            msg, deltas, finish = SCRIPTED[first]
+            if not body.get("stream"):
+                return self._json(200, {"choices": [{"message": msg, "finish_reason": finish}],
+                                        "usage": {"prompt_tokens": 3, "completion_tokens": 5}})
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            for i, delta in enumerate(deltas + [{}]):
+                ev = {"choices": [{"delta": delta, "finish_reason": finish if i == len(deltas) else None}]}
+                b = b"data: " + json.dumps(ev).encode() + b"\n\n"
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
+            end = b"data: [DONE]\n\n"
+            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(end), end)); self.wfile.flush()
+            return
         if first == "boom":
             return self._json(500, {"error": {"code": 500, "message": "boom"}})
         if first == "bad":
@@ -267,6 +298,79 @@ class LlamaRouteCase(unittest.TestCase):
         self.assertEqual(out["eval_count"], 7)
         self.assertEqual(out["prompt_eval_count"], 11)
         self.assertTrue(out["done"])
+
+    def stream_lines(self, path, body):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.gw_port}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return [json.loads(x) for x in r.read().decode().splitlines() if x.strip()]
+
+    def test_tools_and_tool_history_reach_llama_in_openai_shape(self):
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+        self.chat({"model": "qwen3.6:35b", "stream": False, "tools": tools, "messages": [
+            {"role": "user", "content": "weather in Paris and Rome?"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+                {"function": {"name": "get_time", "arguments": {}}}]},
+            {"role": "tool", "content": "noon", "tool_name": "get_time"},
+            {"role": "tool", "content": "20C"}]})
+        sent = SEEN["body"]
+        self.assertEqual(sent["tools"], tools)
+        calls = sent["messages"][1]["tool_calls"]
+        self.assertEqual([(c["type"], c["function"]["name"]) for c in calls],
+                         [("function", "get_weather"), ("function", "get_time")])
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Paris"})
+        self.assertEqual(sent["messages"][2]["tool_call_id"], calls[1]["id"])   # matched by tool_name
+        self.assertEqual(sent["messages"][3]["tool_call_id"], calls[0]["id"])   # the call left open
+        self.assertNotIn("tool_name", sent["messages"][2])
+
+    def test_a_tool_call_reply_is_an_answer_in_ollama_shape(self):
+        out = json.loads(self.chat({"model": "qwen3.6:35b", "stream": False,
+                                    "messages": [{"role": "user", "content": "toolcall"}]}))
+        self.assertEqual(out["message"]["tool_calls"],
+                         [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}])
+        self.assertEqual(out["done_reason"], "stop")
+
+    def test_streamed_tool_call_fragments_arrive_as_one_call(self):
+        lines = self.stream_lines("/api/chat", {"model": "qwen3.6:35b",
+                                                "messages": [{"role": "user", "content": "toolcall"}]})
+        calls = [c for l in lines for c in l["message"].get("tool_calls", [])]
+        self.assertEqual(calls, [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}])
+        self.assertFalse(next(l for l in lines if l["message"].get("tool_calls"))["done"])
+        self.assertTrue(lines[-1]["done"])
+
+    def test_reasoning_comes_back_as_thinking(self):
+        out = json.loads(self.chat({"model": "qwen3.6:35b", "stream": False, "think": "high",
+                                    "messages": [{"role": "user", "content": "reasoning"}]}))
+        self.assertIs(SEEN["body"]["chat_template_kwargs"]["enable_thinking"], True)
+        self.assertEqual((out["message"]["thinking"], out["message"]["content"]), ("2+2 is 4", "4"))
+        lines = self.stream_lines("/api/chat", {"model": "qwen3.6:35b", "think": True,
+                                                "messages": [{"role": "user", "content": "reasoning"}]})
+        self.assertEqual("".join(l["message"].get("thinking", "") for l in lines), "2+2 is 4")
+        self.assertEqual("".join(l["message"]["content"] for l in lines), "4")
+        lines = self.stream_lines("/api/generate", {"model": "qwen3.6:35b", "prompt": "reasoning"})
+        self.assertEqual("".join(l.get("thinking", "") for l in lines), "2+2 is 4")
+
+    def test_keep_alive_zero_unloads_the_model(self):
+        UNLOADS.clear()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.gw_port}/api/generate",
+                                     data=json.dumps({"model": "qwen3.5:4b", "keep_alive": 0}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            out = json.load(r)
+        self.assertEqual((out["done"], out["done_reason"]), (True, "unload"))
+        self.assertEqual(UNLOADS, [{"model": "qwen35-4b"}])
+        out = json.loads(self.chat({"model": "qwen3.6:35b", "stream": False, "keep_alive": "0s",
+                                    "messages": [{"role": "user", "content": "hi"}]}))
+        self.assertEqual(out["message"]["content"], '{"ok": true}')
+        for _ in range(30):
+            if len(UNLOADS) > 1: break
+            time.sleep(0.1)
+        self.assertEqual(UNLOADS[1:], [{"model": "qwen36-35b"}])
+        self.chat({"model": "qwen3.6:35b", "stream": False, "keep_alive": "5m",
+                   "messages": [{"role": "user", "content": "hi"}]})
+        time.sleep(0.3)
+        self.assertEqual(len(UNLOADS), 2, "only keep_alive 0 unloads")
 
     def test_unrouted_model_still_goes_to_ollama(self):
         out = self.chat({"model": "qwen3:8b", "stream": False, "messages": [{"role": "user", "content": "hi"}]})

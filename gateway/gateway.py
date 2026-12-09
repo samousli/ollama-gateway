@@ -302,12 +302,81 @@ def _images_as_openai_parts(messages):
     return out
 
 
+def _tool_turns_as_openai(messages):
+    """Ollama tool turns carry no ids: an assistant's tool_calls have object arguments and a tool result
+    names its tool at most. OpenAI wants string arguments and every result tied to a call id, so ids are
+    made up (call_<message>_<call>) and each result answers the earliest open call, by tool_name if given."""
+    if not isinstance(messages, list):
+        return messages
+    out, open_calls = [], []                             # open_calls: (id, name) not yet answered
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            calls = []
+            for j, c in enumerate(m["tool_calls"]):
+                c = c if isinstance(c, dict) else {}
+                fn = c.get("function") or {}
+                args = fn.get("arguments", {})
+                calls.append({"id": c.get("id") or f"call_{i}_{j}", "type": "function",
+                              "function": {"name": fn.get("name"),
+                                           "arguments": args if isinstance(args, str) else json.dumps(args)}})
+                open_calls.append((calls[-1]["id"], fn.get("name")))
+            m = {**m, "tool_calls": calls}
+        elif isinstance(m, dict) and m.get("role") == "tool":
+            want, name = m.get("tool_call_id"), m.get("tool_name")
+            hit = (next((c for c in open_calls if c[0] == want), None) if want else
+                   next((c for c in open_calls if c[1] == name), None) if name else None)
+            hit = hit or (None if want else open_calls[0] if open_calls else None)
+            m = {k: v for k, v in m.items() if k != "tool_name"}
+            if hit:
+                open_calls.remove(hit)
+                m["tool_call_id"] = hit[0]
+        out.append(m)
+    return out
+
+
+def ollama_tool_calls(calls):
+    """OpenAI tool_calls -> Ollama's, whose arguments are an object. Returns (calls, note). Arguments that
+    do not parse become {} so the client still gets a valid Ollama shape; the note puts the raw text in the
+    run row."""
+    out, bad = [], []
+    for c in calls or []:
+        fn = c.get("function") or {}
+        raw = fn.get("arguments") or "{}"
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            args = None
+        if not isinstance(args, dict):
+            bad.append(f"{fn.get('name')}: {str(raw)[:200]}")
+            args = {}
+        out.append({"function": {"name": fn.get("name"), "arguments": args}})
+    return out, ("unparsable tool arguments: " + "; ".join(bad)) if bad else None
+
+
+def unload_requested(req):
+    return req.get("keep_alive") in (0, "0", "0s", "0m", "0h")
+
+
+def llama_unload(llama_id):
+    """Ask the router to drop a model, as Ollama does for keep_alive 0. Returns a note on failure, else None."""
+    try:
+        c, r = llama_upstream("POST", "/models/unload", json.dumps({"model": llama_id}).encode(),
+                              {"Content-Type": "application/json"}, 30)
+        raw = r.read(); c.close()
+        return None if r.status == 200 else f"unload failed: {upstream_error(r.status, raw)}"
+    except Exception as e:
+        return f"unload failed: {e}"
+
+
 def to_openai(body, stream):
     """Ollama /api/chat body -> llama.cpp /v1/chat/completions body."""
     o = body.get("options") or {}
     out = {"model": ROUTES[body.get("model")],
-           "messages": _images_as_openai_parts(body.get("messages") or []),
+           "messages": _tool_turns_as_openai(_images_as_openai_parts(body.get("messages") or [])),
            "stream": stream}
+    for k in ("tools", "tool_choice"):
+        if body.get(k):
+            out[k] = body[k]
     for src, dst in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
                      ("min_p", "min_p"), ("seed", "seed"), ("num_predict", "max_tokens"),
                      ("stop", "stop"), ("repeat_penalty", "repeat_penalty"), ("presence_penalty", "presence_penalty"),
@@ -320,8 +389,9 @@ def to_openai(body, stream):
     elif fmt == "json":
         out["response_format"] = {"type": "json_object"}
     kw = dict(body.get("chat_template_kwargs") or {})
-    if body.get("think") is False:
-        kw["enable_thinking"] = False          # Ollama's think:false maps to the template switch
+    think = body.get("think")
+    if think is not None:                     # true or a level ("low"/"medium"/"high") turns it on
+        kw["enable_thinking"] = think is not False
     if kw:
         out["chat_template_kwargs"] = kw
     return out
@@ -336,7 +406,8 @@ def read_llama_chat(r):
     except Exception:
         return {}, True, f"unparsable body: {raw[:200]!r}"
     ch = (d.get("choices") or [{}])[0]
-    if not ((ch.get("message") or {}).get("content") or "").strip():
+    msg = ch.get("message") or {}
+    if not (msg.get("content") or "").strip() and not msg.get("tool_calls"):
         return d, True, f"finish={ch.get('finish_reason')} usage={d.get('usage')} timings={d.get('timings')}"
     return d, False, None
 
@@ -363,16 +434,23 @@ def timing_fields(d):
             "prompt_tps": tps(t.get("prompt_per_second")), "gen_tps": tps(t.get("predicted_per_second"))}
 
 
-def ollama_reply(kind, model, text, done, f=None, finish=None, wall=None):
-    """One Ollama-shaped message: a /api/chat or /api/generate chunk, or the final one with the counters."""
+def ollama_reply(kind, model, text, done, f=None, finish=None, wall=None, thinking=None, tool_calls=None):
+    """One Ollama-shaped message: a /api/chat or /api/generate chunk, or the final one with the counters.
+    Generate has no tool calls, and its thinking sits at the top level."""
     out = {"model": model, "created_at": iso_now(), "done": done}
     if kind == "chat":
         out["message"] = {"role": "assistant", "content": text}
+        if thinking:
+            out["message"]["thinking"] = thinking
+        if tool_calls:
+            out["message"]["tool_calls"] = tool_calls
     else:
         out["response"] = text
+        if thinking:
+            out["thinking"] = thinking
     if done:
         f = f or {}
-        out["done_reason"] = finish or "stop"
+        out["done_reason"] = "stop" if finish in (None, "tool_calls") else finish   # Ollama says stop after tool calls
         out["eval_count"] = f.get("tokens_out") or 0
         out["prompt_eval_count"] = f.get("tokens_in") or 0
         if wall is not None:
@@ -612,12 +690,13 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b)); self.wfile.flush()
 
     def _pipe_llama(self, r, model, kind, t_run):
-        """OpenAI SSE stream -> Ollama NDJSON stream. Returns (timing fields, finish reason) from the last
-        chunk, where llama.cpp puts its timings."""
+        """OpenAI SSE stream -> Ollama NDJSON stream. Returns (timing fields from the last chunk, where
+        llama.cpp puts its timings; a note if tool arguments did not parse). Tool calls arrive as argument
+        fragments keyed by index, so they are sent whole in one chunk once the stream ends."""
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
-        last, finish = {}, None
+        last, finish, calls = {}, None, {}
         for raw in r:
             line = raw.strip()
             if not line.startswith(b"data:"): continue
@@ -626,13 +705,23 @@ class H(BaseHTTPRequestHandler):
             if d.get("timings") or d.get("usage"): last = d
             ch = (d.get("choices") or [{}])[0]
             finish = ch.get("finish_reason") or finish
-            piece = (ch.get("delta") or {}).get("content") or ""
-            if piece:
-                self._chunk((json.dumps(ollama_reply(kind, model, piece, False)) + "\n").encode())
+            delta = ch.get("delta") or {}
+            piece, think = delta.get("content") or "", delta.get("reasoning_content") or ""
+            if piece or think:
+                self._chunk((json.dumps(ollama_reply(kind, model, piece, False, thinking=think)) + "\n").encode())
+            for tc in delta.get("tool_calls") or []:
+                c = calls.setdefault(tc.get("index", 0), {"name": "", "arguments": ""})
+                fn = tc.get("function") or {}
+                c["name"] += fn.get("name") or ""
+                c["arguments"] += fn.get("arguments") or ""
+        note = None
+        if calls:
+            tcs, note = ollama_tool_calls([{"function": calls[k]} for k in sorted(calls)])
+            self._chunk((json.dumps(ollama_reply(kind, model, "", False, tool_calls=tcs)) + "\n").encode())
         f = timing_fields(last)
         self._chunk((json.dumps(ollama_reply(kind, model, "", True, f, finish, time.time() - t_run)) + "\n").encode())
         self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
-        return f, finish
+        return f, note
 
     def _embed(self, body):
         """Ollama /api/embed, Ollama /api/embeddings and OpenAI /v1/embeddings all land on the one
@@ -834,11 +923,25 @@ class H(BaseHTTPRequestHandler):
             history.appendleft(row)
 
     def _llama_ollama(self, tk, kind, req, stream, t_run):
-        """An Ollama /api/chat or /api/generate job served by llama.cpp. Returns (result, response text)."""
-        m = tk.m
-        if kind == "generate" and not req.get("prompt"):     # Ollama's "load this model" call: nothing to generate
-            self._send_json(200, ollama_reply(kind, tk.model, "", True, finish="load"))
+        """An Ollama /api/chat or /api/generate job served by llama.cpp. Returns (result, response text).
+        keep_alive 0 unloads the model afterwards, while the lane is still held; other keep_alive values
+        are ignored because the router decides what stays loaded."""
+        unload = unload_requested(req)
+        if not (req.get("prompt") if kind == "generate" else req.get("messages")):   # Ollama's load/unload call
+            note = unload and llama_unload(tk.llama)
+            if note:
+                tk.m["note"] = note
+            self._send_json(200, ollama_reply(kind, tk.model, "", True, finish="unload" if unload else "load"))
             return "ok", None
+        try:
+            return self._llama_complete(tk, kind, req, stream, t_run)
+        finally:
+            note = unload and llama_unload(tk.llama)
+            if note:
+                tk.m["note"] = "; ".join(filter(None, (tk.m.get("note"), note)))
+
+    def _llama_complete(self, tk, kind, req, stream, t_run):
+        m = tk.m
         oai = json.dumps(to_openai(req if kind == "chat" else generate_as_chat(req), stream)).encode()
         for attempt in range(RETRIES + 1):
             resp = self._call(tk, "/v1/chat/completions", oai, {"Content-Type": "application/json"}, llama_conn, None)
@@ -857,8 +960,10 @@ class H(BaseHTTPRequestHandler):
                     self._send_raw(r.status, raw)
                     return "failed", None
                 if stream:
-                    f, _ = self._pipe_llama(r, tk.model, kind, t_run)
+                    f, note = self._pipe_llama(r, tk.model, kind, t_run)
                     m.update(f)
+                    if note:
+                        m["note"] = note
                     return "ok", None
                 d, empty, note = read_llama_chat(r)
             finally:
@@ -867,9 +972,14 @@ class H(BaseHTTPRequestHandler):
                 f = timing_fields(d)
                 m.update(f)
                 ch = (d.get("choices") or [{}])[0]
-                text = (ch.get("message") or {}).get("content") or ""
-                self._send_json(200, ollama_reply(kind, tk.model, text, True, f, ch.get("finish_reason"), time.time() - t_run))
-                return "ok", text
+                msg = ch.get("message") or {}
+                text = msg.get("content") or ""
+                tcs, note = ollama_tool_calls(msg.get("tool_calls"))
+                if note:
+                    m["note"] = note
+                self._send_json(200, ollama_reply(kind, tk.model, text, True, f, ch.get("finish_reason"),
+                                                  time.time() - t_run, msg.get("reasoning_content"), tcs))
+                return "ok", text or (json.dumps(tcs) if tcs else "")
             m["note"] = note                                 # a 200 with nothing in it is not an answer
             if attempt < RETRIES:
                 m["retries"] += 1; stats["retried"] += 1
