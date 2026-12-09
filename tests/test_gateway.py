@@ -273,6 +273,29 @@ class PriorityRules(GatewayCase):
             self.assertIn("PRIORITY_RULES", r.stderr)
 
 
+class Metrics(GatewayCase):
+    def scrape(self):
+        r = urllib.request.urlopen(self.url("/metrics"))
+        self.assertTrue(r.headers["Content-Type"].startswith("text/plain; version=0.0.4"))
+        return r.read().decode()
+
+    def test_a_finished_job_shows_in_counters_and_histograms(self):
+        self.post('we"ird\\model', tag="m", chunks=2)
+        self.wait_idle()
+        text = self.scrape()
+        m = 'we\\"ird\\\\model'
+        self.assertIn(f'gateway_jobs_total{{model="{m}",backend="ollama",result="ok"}} 1', text)
+        self.assertIn(f'gateway_run_seconds_count{{model="{m}"}} 1', text)
+        self.assertIn(f'gateway_wait_seconds_bucket{{model="{m}",le="+Inf"}} 1', text)
+        self.assertIn("gateway_running 0", text)
+        self.assertRegex(text, r"gateway_uptime_seconds \d")
+
+    def test_metrics_shows_the_running_job(self):
+        t = self.bg("A", tag="busy", chunks=8); time.sleep(0.2)
+        self.assertIn("gateway_running 1", self.scrape())
+        t.join()
+
+
 class LlamaRouteCase(unittest.TestCase):
     """Clients speak Ollama; the routed models are served by a llama.cpp OpenAI server."""
     ROUTES = "qwen3.6:35b=qwen36-35b,qwen3.5:4b=qwen35-4b"

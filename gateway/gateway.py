@@ -14,7 +14,7 @@ Speaks the Ollama API on the front, so clients only change their base URL.
 - Everything else (tags, ps, show, version, pull...) is passed through unqueued.
 - llama.cpp's own timings (prompt evaluated vs cached, generation) land in the run db; a job whose
   model the router has not loaded is a cold start, shown as "loading model" in the queue.
-- GET / is the status page, GET /_status.json its data, GET /_queue the queue state.
+- GET /metrics is Prometheus text. GET / is the status page, GET /_status.json its data, GET /_queue the queue state.
 """
 import collections, datetime, http.client, ipaddress, json, os, select, socket, sqlite3, threading, time, itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -119,9 +119,75 @@ def log_line(kind, d):
             pass
 
 
+# ---------- metrics ----------
+# Prometheus state, fed by record() and rendered by GET /metrics. Counters are keyed (name, label tuple);
+# histograms by (name, model) -> [per-bucket counts incl. +Inf, sum].
+BUCKETS = (0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600)
+METRICS_LOCK = threading.Lock()
+counters = collections.defaultdict(float)
+histograms = {}
+
+
+def observe(row):
+    m = row.get("model") or "?"
+    with METRICS_LOCK:
+        counters["gateway_jobs_total", (m, row.get("backend") or "?", row.get("result") or "?")] += 1
+        for direction, col in (("in", "tokens_in"), ("out", "tokens_out")):
+            if row.get(col):
+                counters["gateway_tokens_total", (m, direction)] += row[col]
+        if row.get("cold"):
+            counters["gateway_cold_starts_total", (m,)] += 1
+        for name, col in (("gateway_wait_seconds", "wait_s"), ("gateway_run_seconds", "run_s")):
+            v = row.get(col)
+            if v is not None:
+                h = histograms.setdefault((name, m), [[0] * (len(BUCKETS) + 1), 0.0])
+                h[0][next((i for i, b in enumerate(BUCKETS) if v <= b), len(BUCKETS))] += 1
+                h[1] += v
+
+
+def _labels(**kv):
+    return "{" + ",".join('%s="%s"' % (k, str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n"))
+                          for k, v in kv.items()) + "}"
+
+
+def metrics_text():
+    """Prometheus text exposition format 0.0.4."""
+    out = []
+    with METRICS_LOCK:
+        for name, label_names, help_ in (
+                ("gateway_jobs_total", ("model", "backend", "result"), "Finished GPU jobs."),
+                ("gateway_tokens_total", ("model", "direction"), "Prompt (in) and generated (out) tokens."),
+                ("gateway_cold_starts_total", ("model",), "Jobs that began with the model not loaded.")):
+            out += [f"# HELP {name} {help_}", f"# TYPE {name} counter"]
+            out += [f"{name}{_labels(**dict(zip(label_names, k)))} {v:g}"
+                    for (n, k), v in sorted(counters.items()) if n == name]
+        for name, help_ in (("gateway_wait_seconds", "Time a job waited in the queue."),
+                            ("gateway_run_seconds", "Time a job held the GPU lane.")):
+            out += [f"# HELP {name} {help_}", f"# TYPE {name} histogram"]
+            for (n, m), (counts, total) in sorted(histograms.items()):
+                if n != name:
+                    continue
+                cum = 0
+                for le, c in zip([*map(str, BUCKETS), "+Inf"], counts):
+                    cum += c
+                    out.append(f"{name}_bucket{_labels(model=m, le=le)} {cum}")
+                out += [f"{name}_sum{_labels(model=m)} {total:g}", f"{name}_count{_labels(model=m)} {cum}"]
+    with cv:
+        gauges = (("gateway_queue_waiting", "Jobs waiting for the lane.", len(waiting)),
+                  ("gateway_running", "1 while a job holds the lane.", int(running is not None)),
+                  ("gateway_uptime_seconds", "Seconds since the gateway started.", round(time.time() - STARTED, 1)))
+    for name, help_, v in gauges:
+        out += [f"# HELP {name} {help_}", f"# TYPE {name} gauge", f"{name} {v:g}"]
+    return "\n".join(out) + "\n"
+
+
 def record(row):
     """Never raises: logging must not fail a request."""
     log_line("run", {c: row.get(c) for c in COLS})
+    try:
+        observe(row)
+    except Exception:
+        pass
     db = run_db()
     if db is None:
         return
@@ -854,6 +920,10 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b))); self.end_headers(); return self.wfile.write(b)
         if self.path == "/_status.json":
             return self._send_json(200, status_json())
+        if self.path == "/metrics":
+            b = metrics_text().encode()
+            self.send_response(200); self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); return self.wfile.write(b)
         if self.path == "/_ui":                             # the old second page; everything is on / now
             self.send_response(301); self.send_header("Location", "/"); self.send_header("Content-Length", "0")
             return self.end_headers()
