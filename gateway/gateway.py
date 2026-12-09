@@ -129,11 +129,16 @@ BUCKETS = (0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600)
 METRICS_LOCK = threading.Lock()
 counters = collections.defaultdict(float)
 histograms = {}
+MODEL_LABELS = set()
+MAX_MODEL_LABELS = 64          # the model name is client-controlled; unbounded labels would grow memory and the scrape
 
 
 def observe(row):
-    m = row.get("model") or "?"
     with METRICS_LOCK:
+        m = str(row.get("model") or "?")
+        if m not in MODEL_LABELS:
+            m = m if len(MODEL_LABELS) < MAX_MODEL_LABELS else "other"
+            MODEL_LABELS.add(m)
         counters["gateway_jobs_total", (m, row.get("backend") or "?", row.get("result") or "?")] += 1
         for direction, col in (("in", "tokens_in"), ("out", "tokens_out")):
             if row.get(col):
@@ -146,6 +151,11 @@ def observe(row):
                 h = histograms.setdefault((name, m), [[0] * (len(BUCKETS) + 1), 0.0])
                 h[0][next((i for i, b in enumerate(BUCKETS) if v <= b), len(BUCKETS))] += 1
                 h[1] += v
+
+
+def _num(v):
+    """Exact sample value: ints as ints (":g" would round 1234567 to 1.23457e+06), floats by repr."""
+    return str(int(v)) if float(v).is_integer() else repr(float(v))
 
 
 def _labels(**kv):
@@ -162,7 +172,7 @@ def metrics_text():
                 ("gateway_tokens_total", ("model", "direction"), "Prompt (in) and generated (out) tokens."),
                 ("gateway_cold_starts_total", ("model",), "Jobs that began with the model not loaded.")):
             out += [f"# HELP {name} {help_}", f"# TYPE {name} counter"]
-            out += [f"{name}{_labels(**dict(zip(label_names, k)))} {v:g}"
+            out += [f"{name}{_labels(**dict(zip(label_names, k)))} {_num(v)}"
                     for (n, k), v in sorted(counters.items()) if n == name]
         for name, help_ in (("gateway_wait_seconds", "Time a job waited in the queue."),
                             ("gateway_run_seconds", "Time a job held the GPU lane.")):
@@ -174,13 +184,13 @@ def metrics_text():
                 for le, c in zip([*map(str, BUCKETS), "+Inf"], counts):
                     cum += c
                     out.append(f"{name}_bucket{_labels(model=m, le=le)} {cum}")
-                out += [f"{name}_sum{_labels(model=m)} {total:g}", f"{name}_count{_labels(model=m)} {cum}"]
+                out += [f"{name}_sum{_labels(model=m)} {_num(total)}", f"{name}_count{_labels(model=m)} {cum}"]
     with cv:
         gauges = (("gateway_queue_waiting", "Jobs waiting for the lane.", len(waiting)),
                   ("gateway_running", "1 while a job holds the lane.", int(running is not None)),
                   ("gateway_uptime_seconds", "Seconds since the gateway started.", round(time.time() - STARTED, 1)))
     for name, help_, v in gauges:
-        out += [f"# HELP {name} {help_}", f"# TYPE {name} gauge", f"{name} {v:g}"]
+        out += [f"# HELP {name} {help_}", f"# TYPE {name} gauge", f"{name} {_num(v)}"]
     return "\n".join(out) + "\n"
 
 
@@ -300,6 +310,12 @@ class Ticket:
         self.state = "waiting"
         self.llama = ROUTES.get(model) if routed(model) else None
         self.m = {"retries": 0}
+        self.bad_args = []                                   # raw tool arguments: calls table only, never the public note
+
+    def bad_tool_args(self, bad):
+        if bad:
+            self.bad_args = bad
+            self.m["note"] = "unparsable tool arguments for " + ", ".join(str(n) for n, _ in bad)
 
     def rank(self):
         # lowest wins: interactive before batch; then jobs that waited past AFFINITY_MAX_WAIT (oldest first) before the
@@ -439,9 +455,9 @@ def _tool_turns_as_openai(messages):
 
 
 def ollama_tool_calls(calls):
-    """OpenAI tool_calls -> Ollama's, whose arguments are an object. Returns (calls, note). Arguments that
-    do not parse become {} so the client still gets a valid Ollama shape; the note puts the raw text in the
-    run row."""
+    """OpenAI tool_calls -> Ollama's, whose arguments are an object. Returns (calls, bad), bad being
+    (name, raw text) for each call whose arguments did not parse; those become {} so the client still gets a
+    valid Ollama shape. The raw text is model output, so callers keep it out of the public note."""
     out, bad = [], []
     for c in calls or []:
         fn = c.get("function") or {}
@@ -451,10 +467,15 @@ def ollama_tool_calls(calls):
         except ValueError:
             args = None
         if not isinstance(args, dict):
-            bad.append(f"{fn.get('name')}: {str(raw)[:200]}")
+            bad.append((fn.get("name"), str(raw)[:200]))
             args = {}
         out.append({"function": {"name": fn.get("name"), "arguments": args}})
-    return out, ("unparsable tool arguments: " + "; ".join(bad)) if bad else None
+    return out, bad
+
+
+def is_load_call(kind, req):
+    """Ollama's load/unload call: no prompt or messages, so nothing is generated."""
+    return not (req.get("prompt") if kind == "generate" else req.get("messages"))
 
 
 def unload_requested(req):
@@ -649,7 +670,7 @@ function load(){
   document.getElementById("cards").innerHTML=d.backends.map(b=>
    "<div class=card><b><span class='dot "+(b.ok?"ok":"bad")+"'></span>"+e(b.name)+"</b>"+
    (b.models.length?b.models.map(m=>"<div>"+e(m.name)+" <span class=mut>"+e(m.state)+"</span>"+
-     (b.unload?" <button data-m='"+e(m.name)+"'>unload</button>":"")+"</div>").join(""):"<div class=mut>no model loaded</div>")+
+     (!d.auth&&b.unload?" <button data-m='"+e(m.name)+"'>unload</button>":"")+"</div>").join(""):"<div class=mut>no model loaded</div>")+
    "<div class=mut style='margin-top:6px'>"+e(b.detail)+"</div></div>").join("");
   const q=d.queue;
   table("queue",["state","model","priority","age"],
@@ -756,7 +777,7 @@ def status_json():
     with cv:
         q = {"running": running and job_view(running, now), "waiting": [job_view(t, now) for t in waiting]}
         since = dict(stats)
-    return {"uptime": _uptime(), "db": bool(RUN_DB), "queue": q, "backends": backend_cards(),
+    return {"auth": bool(API_KEY), "uptime": _uptime(), "db": bool(RUN_DB), "queue": q, "backends": backend_cards(),
             "day": day_summary(), "recent": recent_jobs(), "since_start": since}
 
 
@@ -796,7 +817,7 @@ class H(BaseHTTPRequestHandler):
 
     def _pipe_llama(self, r, model, kind, t_run):
         """OpenAI SSE stream -> Ollama NDJSON stream. Returns (timing fields from the last chunk, where
-        llama.cpp puts its timings; a note if tool arguments did not parse). Tool calls arrive as argument
+        llama.cpp puts its timings; the tool calls whose arguments did not parse). Tool calls arrive as argument
         fragments keyed by index, so they are sent whole in one chunk once the stream ends."""
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
@@ -819,14 +840,14 @@ class H(BaseHTTPRequestHandler):
                 fn = tc.get("function") or {}
                 c["name"] += fn.get("name") or ""
                 c["arguments"] += fn.get("arguments") or ""
-        note = None
+        bad = []
         if calls:
-            tcs, note = ollama_tool_calls([{"function": calls[k]} for k in sorted(calls)])
+            tcs, bad = ollama_tool_calls([{"function": calls[k]} for k in sorted(calls)])
             self._chunk((json.dumps(ollama_reply(kind, model, "", False, tool_calls=tcs)) + "\n").encode())
         f = timing_fields(last)
         self._chunk((json.dumps(ollama_reply(kind, model, "", True, f, finish, time.time() - t_run)) + "\n").encode())
         self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
-        return f, note
+        return f, bad
 
     def _embed(self, body):
         """Ollama /api/embed, Ollama /api/embeddings and OpenAI /v1/embeddings all land on the one
@@ -1001,15 +1022,17 @@ class H(BaseHTTPRequestHandler):
         try: req = json.loads(body or b"{}")
         except Exception: req = {}
         if not isinstance(req, dict): req = {}
-        tk = Ticket(req.get("model", "?"), priority(self.headers.get("X-Priority"), self.client_address[0],
-                                              self.headers.get("User-Agent"), req.get("model")), self.path)
+        model = req.get("model")
+        if not isinstance(model, str): model = "?"
+        tk = Ticket(model, priority(self.headers.get("X-Priority"), self.client_address[0],
+                                    self.headers.get("User-Agent"), model), self.path)
         got = acquire(tk, self.connection)
         if got == "gone": return
         if got == "timeout": return self._send_json(503, {"error": "gateway: queue wait timed out"})
         t_run, m, result, resp_text = time.time(), tk.m, "ok", None
         kind = {"/api/chat": "chat", "/api/generate": "generate"}.get(self.path)
         stream = wants_stream(self.path, req)
-        if tk.llama:
+        if tk.llama and not (kind and is_load_call(kind, req)):   # a load/unload call generates nothing to be cold for
             st = llama_status(tk.llama)
             m["cold"] = int(st is not None and st != "loaded")
             if m["cold"]: tk.state = "loading"
@@ -1042,7 +1065,8 @@ class H(BaseHTTPRequestHandler):
         row = {"ts": tk.t, "model": tk.model, "backend": "llama" if tk.llama else "ollama", "path": tk.path,
                "prio": tk.prio, "wait_s": round(t_run - tk.t, 2), "run_s": round(run_s, 2), "result": result, **m}
         run_id = record(row)
-        save_call(run_id, extract_prompt(body), resp_text, {"path": tk.path, "model": tk.model, "stream": stream})
+        save_call(run_id, extract_prompt(body), resp_text, {"path": tk.path, "model": tk.model, "stream": stream,
+                                                          **({"tool_args": tk.bad_args} if tk.bad_args else {})})
         with cv:
             history.appendleft(row)
 
@@ -1051,7 +1075,7 @@ class H(BaseHTTPRequestHandler):
         keep_alive 0 unloads the model afterwards, while the lane is still held; other keep_alive values
         are ignored because the router decides what stays loaded."""
         unload = unload_requested(req)
-        if not (req.get("prompt") if kind == "generate" else req.get("messages")):   # Ollama's load/unload call
+        if is_load_call(kind, req):
             note = unload and llama_unload(tk.llama)
             if note:
                 tk.m["note"] = note
@@ -1084,10 +1108,9 @@ class H(BaseHTTPRequestHandler):
                     self._send_raw(r.status, raw)
                     return "failed", None
                 if stream:
-                    f, note = self._pipe_llama(r, tk.model, kind, t_run)
+                    f, bad = self._pipe_llama(r, tk.model, kind, t_run)
                     m.update(f)
-                    if note:
-                        m["note"] = note
+                    tk.bad_tool_args(bad)
                     return "ok", None
                 d, empty, note = read_llama_chat(r)
             finally:
@@ -1098,9 +1121,8 @@ class H(BaseHTTPRequestHandler):
                 ch = (d.get("choices") or [{}])[0]
                 msg = ch.get("message") or {}
                 text = msg.get("content") or ""
-                tcs, note = ollama_tool_calls(msg.get("tool_calls"))
-                if note:
-                    m["note"] = note
+                tcs, bad = ollama_tool_calls(msg.get("tool_calls"))
+                tk.bad_tool_args(bad)
                 self._send_json(200, ollama_reply(kind, tk.model, text, True, f, ch.get("finish_reason"),
                                                   time.time() - t_run, msg.get("reasoning_content"), tcs))
                 return "ok", text or (json.dumps(tcs) if tcs else "")

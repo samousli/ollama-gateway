@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Gateway tests against fake upstreams. Run from the repo root: python3 -W ignore -m unittest discover -s tests -v"""
-import http.client, json, os, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.request
+import http.client, json, os, re, socket, sqlite3, subprocess, sys, tempfile, threading, time, unittest, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK = threading.Lock()
 EXEC = []                      # tags in the order the fake upstream started them
+UP_HEADERS = []                # header names of each POST the fake Ollama received
 FAIL_ONCE = {"crash": True}
 
 
@@ -26,7 +27,7 @@ class Fake(BaseHTTPRequestHandler):
         tag = d.get("tag", d["model"])
         if tag == "crash" and FAIL_ONCE.pop("crash", False):
             return self._json(500, {"error": "boom"})
-        with LOCK: EXEC.append(tag)
+        with LOCK: EXEC.append(tag); UP_HEADERS.append({k.lower() for k in self.headers.keys()})
         n, gap = d.get("chunks", 2), d.get("gap", 0.05)
         self.send_response(200); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
         try:
@@ -148,6 +149,12 @@ SCRIPTED = {
                                    "function": {"name": "get_weather", "arguments": '{"city": '}}]},
                   {"tool_calls": [{"index": 0, "function": {"arguments": '"Paris"}'}}]}],
                  "tool_calls"),
+    "badtool": ({"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "x2", "type": "function",
+                     "function": {"name": "get_weather", "arguments": '{"city": SECRETARGS'}}]},
+                [{"tool_calls": [{"index": 0, "id": "x2", "type": "function",
+                                  "function": {"name": "get_weather", "arguments": '{"city": SECRETARGS'}}]}],
+                "tool_calls"),
     "reasoning": ({"role": "assistant", "content": "4", "reasoning_content": "2+2 is 4"},
                   [{"reasoning_content": "2+2 "}, {"reasoning_content": "is 4"}, {"content": "4"}],
                   "stop"),
@@ -190,6 +197,10 @@ class FakeLlama(BaseHTTPRequestHandler):
             end = b"data: [DONE]\n\n"
             self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(end), end)); self.wfile.flush()
             return
+        if first == "bigtokens":
+            return self._json(200, {"choices": [{"message": {"role": "assistant", "content": "x"},
+                                                 "finish_reason": "stop"}],
+                                    "usage": {"prompt_tokens": 1234567, "completion_tokens": 5}})
         if first == "boom":
             return self._json(500, {"error": {"code": 500, "message": "boom"}})
         if first == "bad":
@@ -290,6 +301,20 @@ class Metrics(GatewayCase):
         self.assertIn("gateway_running 0", text)
         self.assertRegex(text, r"gateway_uptime_seconds \d")
 
+    def test_a_non_string_model_does_not_break_the_scrape(self):
+        self.post(5, tag="nonstr", chunks=1)
+        self.wait_idle()
+        self.assertRegex(self.scrape(), r"gateway_uptime_seconds \d")
+
+    def test_model_label_cardinality_is_capped(self):
+        for i in range(70):
+            self.post(f"card-{i}", tag="card", chunks=1, gap=0)
+        self.wait_idle()
+        text = self.scrape()
+        models = set(re.findall(r'gateway_jobs_total\{model="([^"]*)"', text))
+        self.assertIn("other", models)
+        self.assertLessEqual(len(models), 65)
+
     def test_metrics_shows_the_running_job(self):
         t = self.bg("A", tag="busy", chunks=8); time.sleep(0.2)
         self.assertIn("gateway_running 1", self.scrape())
@@ -310,6 +335,20 @@ class ApiKey(GatewayCase):
             self.assertEqual(cm.exception.headers["WWW-Authenticate"], "Bearer")
             self.assertEqual(json.load(cm.exception), {"error": "unauthorized"})
         self.assertEqual(EXEC, [])
+
+    def test_the_key_is_not_forwarded_upstream(self):
+        UP_HEADERS.clear()
+        self.chat({"Authorization": "Bearer s3cret", "X-API-Key": "s3cret", "X-Other": "1"})
+        self.assertTrue(UP_HEADERS)
+        for names in UP_HEADERS:
+            self.assertNotIn("authorization", names)
+            self.assertNotIn("x-api-key", names)
+            self.assertIn("x-other", names)
+
+    def test_status_json_says_auth_is_on_so_the_page_can_hide_unload(self):
+        self.assertIs(json.load(urllib.request.urlopen(self.url("/_status.json")))["auth"], True)
+        html = urllib.request.urlopen(self.url("/")).read().decode()
+        self.assertIn("!d.auth&&b.unload", html)
 
     def test_either_header_form_is_accepted(self):
         for headers in ({"Authorization": "Bearer s3cret"}, {"X-API-Key": "s3cret"}):
@@ -425,6 +464,35 @@ class LlamaRouteCase(unittest.TestCase):
         self.assertEqual(calls, [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}])
         self.assertFalse(next(l for l in lines if l["message"].get("tool_calls"))["done"])
         self.assertTrue(lines[-1]["done"])
+
+    def test_unparsable_tool_arguments_stay_out_of_the_public_note(self):
+        for stream in (False, True):
+            self.chat({"model": "qwen3.6:35b", "stream": stream,
+                       "messages": [{"role": "user", "content": "badtool"}]})
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.gw_port}/_status.json", timeout=10) as r:
+                public = r.read().decode()
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.gw_port}/_queue", timeout=10) as r:
+                public += r.read().decode()
+            self.assertNotIn("SECRETARGS", public)
+            note, meta = self.row_for("badtool", "note, meta")
+            self.assertIn("get_weather", note)
+            self.assertNotIn("SECRETARGS", note)
+            self.assertIn("SECRETARGS", meta)
+
+    def test_token_counters_render_exactly_above_a_million(self):
+        self.chat({"model": "qwen3.6:35b", "stream": False, "messages": [{"role": "user", "content": "bigtokens"}]})
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.gw_port}/metrics", timeout=10) as r:
+            text = r.read().decode()
+        self.assertRegex(text, r'gateway_tokens_total\{model="qwen3.6:35b",direction="in"\} (\d+)\n')
+        total = int(re.search(r'gateway_tokens_total\{model="qwen3.6:35b",direction="in"\} (\d+)\n', text).group(1))
+        self.assertGreaterEqual(total, 1234567)
+
+    def test_a_load_call_is_not_a_cold_start(self):
+        self.post_json("/api/generate", {"model": "qwen3.5:4b", "keep_alive": 0})
+        cold, note = self.wait_rows("SELECT cold, note FROM runs WHERE path='/api/generate' AND model='qwen3.5:4b' "
+                                    "ORDER BY id DESC LIMIT 1")[0]
+        self.assertFalse(cold)
+        self.assertNotIn("cold start", note or "")
 
     def test_reasoning_comes_back_as_thinking(self):
         out = json.loads(self.chat({"model": "qwen3.6:35b", "stream": False, "think": "high",
