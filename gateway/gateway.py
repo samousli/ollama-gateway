@@ -16,7 +16,7 @@ Speaks the Ollama API on the front, so clients only change their base URL.
   model the router has not loaded is a cold start, shown as "loading model" in the queue.
 - GET /metrics is Prometheus text. GET / is the status page, GET /_status.json its data, GET /_queue the queue state.
 """
-import collections, datetime, http.client, ipaddress, json, os, select, socket, sqlite3, threading, time, itertools
+import collections, datetime, hmac, http.client, ipaddress, json, os, select, socket, sqlite3, threading, time, itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
@@ -61,6 +61,9 @@ def parse_rules(spec):
 
 
 PRIORITY_RULES = parse_rules(os.environ.get("PRIORITY_RULES", ""))
+API_KEY = os.environ.get("API_KEY", "")                   # empty = no auth
+# Read-only pages: timings and model names, never prompt text, and a browser cannot attach a bearer token.
+OPEN_PATHS = ("/", "/_status", "/_status.json", "/_queue", "/metrics", "/_ui")
 # Only inference endpoints take the GPU lane. /v1/models and everything else pass straight through.
 EMBED_PATHS = ("/api/embed", "/api/embeddings", "/v1/embeddings")
 GPU = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -768,7 +771,8 @@ class H(BaseHTTPRequestHandler):
 
     def _fwd_headers(self):
         return {k: v for k, v in self.headers.items()
-                if k.lower() not in ("host", "connection", "x-priority", "content-length", "transfer-encoding")}
+                if k.lower() not in ("host", "connection", "x-priority", "content-length", "transfer-encoding")
+                and not (API_KEY and k.lower() in ("authorization", "x-api-key"))}
 
     def _send_json(self, code, obj):
         b = json.dumps(obj).encode()
@@ -913,7 +917,21 @@ class H(BaseHTTPRequestHandler):
                 d.setdefault("models", []).append({"name": name, "model": name, "size": 0,
                                                    "size_vram": 0, "expires_at": ""})
         return d
+    def _authorized(self):
+        if not API_KEY or (self.command == "GET" and self.path in OPEN_PATHS):
+            return True
+        scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
+        bearer = token if scheme.lower() == "bearer" else ""
+        return any(hmac.compare_digest(given.encode(), API_KEY.encode())
+                   for given in (bearer, self.headers.get("X-API-Key") or ""))
+
     def handle_any(self):
+        if not self._authorized():
+            b = b'{"error": "unauthorized"}'
+            self.send_response(401); self.send_header("Content-Type", "application/json")
+            self.send_header("WWW-Authenticate", "Bearer"); self.send_header("Content-Length", str(len(b)))
+            self.send_header("Connection", "close"); self.end_headers(); self.close_connection = True
+            return self.wfile.write(b)
         if self.path in ("/", "/_status"):
             b = STATUS_HTML.encode()
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")

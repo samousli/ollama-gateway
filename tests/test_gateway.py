@@ -296,6 +296,36 @@ class Metrics(GatewayCase):
         t.join()
 
 
+class ApiKey(GatewayCase):
+    ENV = {"API_KEY": "s3cret"}
+    def chat(self, headers):
+        body = json.dumps({"model": "A", "tag": "k", "chunks": 1}).encode()
+        return urllib.request.urlopen(urllib.request.Request(self.url("/api/chat"), body, headers), timeout=10)
+
+    def test_a_request_without_the_key_is_rejected_before_it_is_queued(self):
+        for headers in ({}, {"Authorization": "Bearer nope"}, {"X-API-Key": "nope"}, {"Authorization": "s3cret"}):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.chat(headers)
+            self.assertEqual(cm.exception.code, 401)
+            self.assertEqual(cm.exception.headers["WWW-Authenticate"], "Bearer")
+            self.assertEqual(json.load(cm.exception), {"error": "unauthorized"})
+        self.assertEqual(EXEC, [])
+
+    def test_either_header_form_is_accepted(self):
+        for headers in ({"Authorization": "Bearer s3cret"}, {"X-API-Key": "s3cret"}):
+            self.assertEqual(self.chat(headers).status, 200)
+
+    def test_status_pages_stay_open_but_posts_to_them_do_not(self):
+        for p in ("/", "/_status.json", "/_queue", "/metrics"):
+            self.assertEqual(urllib.request.urlopen(self.url(p)).status, 200, p)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(urllib.request.Request(self.url("/api/tags")))
+        self.assertEqual(cm.exception.code, 401)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(urllib.request.Request(self.url("/_unload?model=A"), b"{}"))
+        self.assertEqual(cm.exception.code, 401)
+
+
 class LlamaRouteCase(unittest.TestCase):
     """Clients speak Ollama; the routed models are served by a llama.cpp OpenAI server."""
     ROUTES = "qwen3.6:35b=qwen36-35b,qwen3.5:4b=qwen35-4b"
