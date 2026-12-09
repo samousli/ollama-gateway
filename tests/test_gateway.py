@@ -239,6 +239,40 @@ class StdoutLogOff(StdoutLog):
         self.assertEqual(self.lines(), [])
 
 
+class PriorityRules(GatewayCase):
+    ENV = {"PRIORITY_RULES": "ua:FeedBot=batch,model:bulk:7b=batch,ip:10.9.0.0/16=batch"}
+    def send(self, model, headers, **extra):
+        body = json.dumps({"model": model, **extra}).encode()
+        return urllib.request.urlopen(urllib.request.Request(self.url("/api/chat"), body, headers), timeout=30).read()
+    def run_behind(self, first, second):
+        """A blocker holds the lane; `first` queues, then `second`. Returns the order the upstream ran them."""
+        ts = [self.bg("A", tag="block", chunks=8)]; time.sleep(0.15)
+        for model, headers, tag in (first, second):
+            t = threading.Thread(target=self.send, args=(model, headers), kwargs={"tag": tag}); t.start(); ts.append(t)
+            time.sleep(0.1)
+        [t.join() for t in ts]
+        return EXEC[1:]
+
+    def test_user_agent_rule_makes_a_job_yield_to_an_interactive_one(self):
+        order = self.run_behind(("B", {"User-Agent": "feedbot/1.0"}, "feed"), ("C", {}, "chat"))
+        self.assertEqual(order, ["chat", "feed"])
+
+    def test_model_rule_makes_a_job_yield(self):
+        order = self.run_behind(("bulk:7b", {}, "bulk"), ("C", {}, "chat"))
+        self.assertEqual(order, ["chat", "bulk"])
+
+    def test_explicit_header_beats_the_rule(self):
+        order = self.run_behind(("B", {"User-Agent": "feedbot", "X-Priority": "interactive"}, "feed"), ("C", {}, "chat"))
+        self.assertEqual(order, ["feed", "chat"])
+
+    def test_a_malformed_rule_stops_startup(self):
+        for bad in ("nonsense", "ua:x=urgent", "ip:not-an-ip=batch", "color:red=batch", "ua:=batch"):
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "gateway", "gateway.py")], capture_output=True, text=True,
+                               env={**os.environ, "PRIORITY_RULES": bad, "PORT": str(free_port())}, timeout=10)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn("PRIORITY_RULES", r.stderr)
+
+
 class LlamaRouteCase(unittest.TestCase):
     """Clients speak Ollama; the routed models are served by a llama.cpp OpenAI server."""
     ROUTES = "qwen3.6:35b=qwen36-35b,qwen3.5:4b=qwen35-4b"

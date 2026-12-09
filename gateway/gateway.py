@@ -8,7 +8,7 @@ Speaks the Ollama API on the front, so clients only change their base URL.
 - GPU endpoints (chat/generate/embed/v1) run one at a time.
 - Order: interactive before batch; within a priority, same model as the last job first
   (fewer model swaps); a batch job waiting > BATCH_MAX_WAIT is treated as interactive.
-- Priority comes from the X-Priority header (interactive|batch); default interactive.
+- Priority: the X-Priority header (interactive|batch), else the first PRIORITY_RULES match, else interactive.
 - If upstream fails (5xx / connection error) before any byte reached the client, wait
   for Ollama to answer /api/version again, then retry (RETRIES times).
 - Everything else (tags, ps, show, version, pull...) is passed through unqueued.
@@ -16,7 +16,7 @@ Speaks the Ollama API on the front, so clients only change their base URL.
   model the router has not loaded is a cold start, shown as "loading model" in the queue.
 - GET / is the status page, GET /_status.json its data, GET /_queue the queue state.
 """
-import collections, datetime, http.client, json, os, select, socket, sqlite3, threading, time, itertools
+import collections, datetime, http.client, ipaddress, json, os, select, socket, sqlite3, threading, time, itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
@@ -42,6 +42,25 @@ RUN_PROMPTS = os.environ.get("RUN_PROMPTS", "1") != "0"    # keep prompt and res
 RUN_PROMPT_MAX = int(os.environ.get("RUN_PROMPT_MAX", "32768"))   # characters kept per field
 RUN_KEEP_DAYS = int(os.environ.get("RUN_KEEP_DAYS", "90"))
 LOG_STDOUT = os.environ.get("LOG_STDOUT", "1") != "0"     # one JSON line per job and event, for `docker logs`
+
+
+def parse_rules(spec):
+    """PRIORITY_RULES -> ((kind, matcher, prio), ...). A bad rule stops startup instead of being ignored."""
+    rules = []
+    for item in (x.strip() for x in spec.split(",") if x.strip()):
+        left, _, prio = item.rpartition("=")                   # model names contain ':', so the prio is what follows the last '='
+        kind, _, want = left.partition(":")
+        try:
+            if kind not in ("ip", "ua", "model") or not want or prio not in ("batch", "interactive"):
+                raise ValueError("expected ip:<addr|CIDR>, ua:<text> or model:<name>, then =batch or =interactive")
+            want = ipaddress.ip_network(want, strict=False) if kind == "ip" else want.lower() if kind == "ua" else want
+        except ValueError as e:
+            raise SystemExit(f"PRIORITY_RULES: bad rule {item!r}: {e}")
+        rules.append((kind, want, prio))
+    return tuple(rules)
+
+
+PRIORITY_RULES = parse_rules(os.environ.get("PRIORITY_RULES", ""))
 # Only inference endpoints take the GPU lane. /v1/models and everything else pass straight through.
 EMBED_PATHS = ("/api/embed", "/api/embeddings", "/v1/embeddings")
 GPU = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -150,6 +169,22 @@ def save_call(run_id, prompt, response=None, meta=None):
             db.commit()
     except Exception:
         pass
+
+
+def priority(header, peer, ua, model):
+    """An explicit X-Priority always wins; otherwise the first matching rule; otherwise interactive."""
+    if header:
+        return header.lower()
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        addr = None
+    ua = (ua or "").lower()
+    for kind, want, prio in PRIORITY_RULES:
+        if (kind == "ip" and addr is not None and addr in want) or (kind == "ua" and want in ua) \
+                or (kind == "model" and want == model):
+            return prio
+    return "interactive"
 
 
 def event(kind, **detail):
@@ -878,7 +913,8 @@ class H(BaseHTTPRequestHandler):
         try: req = json.loads(body or b"{}")
         except Exception: req = {}
         if not isinstance(req, dict): req = {}
-        tk = Ticket(req.get("model", "?"), (self.headers.get("X-Priority") or "interactive").lower(), self.path)
+        tk = Ticket(req.get("model", "?"), priority(self.headers.get("X-Priority"), self.client_address[0],
+                                              self.headers.get("User-Agent"), req.get("model")), self.path)
         got = acquire(tk, self.connection)
         if got == "gone": return
         if got == "timeout": return self._send_json(503, {"error": "gateway: queue wait timed out"})
