@@ -1,6 +1,6 @@
 services:
   gateway:
-    build: https://github.com/samousli/ollama-gateway.git
+    image: ghcr.io/samousli/ollama-gateway:latest   # pin a version tag, e.g. 1.2.3
     container_name: ollama-gateway
     restart: unless-stopped
     ports:

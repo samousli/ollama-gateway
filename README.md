@@ -77,7 +77,7 @@ The shortest path is a llama.cpp router and the gateway in one compose file. Put
 ```yaml
 services:
   gateway:
-    build: https://github.com/samousli/ollama-gateway.git
+    image: ghcr.io/samousli/ollama-gateway:latest   # pin a version tag, e.g. 1.2.3
     container_name: ollama-gateway
     restart: unless-stopped
     ports:
@@ -106,6 +106,8 @@ services:
     security_opt:
       - no-new-privileges:true
 ```
+
+Images are published to GHCR on every push to `main` and for version tags. Building from source still works with `docker build .`.
 
 Then point your apps at `http://<host>:11435` where they had `:11434`, and open the same address in
 a browser for the status page.
