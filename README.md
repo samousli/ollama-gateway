@@ -48,8 +48,8 @@ queue and the record keeping too.
   jobs for the model that's already loaded go before ones that would cause a swap. Waiting time
   wins in the end, so nothing starves.
 - **Ollama API in, llama.cpp out.** `/api/chat`, `/api/generate` and `/api/embed` are translated in
-  both directions, including streaming, JSON-schema output and `think: false`. Models you don't route
-  pass through to Ollama unchanged.
+  both directions, including streaming, JSON-schema output, tool calls and thinking. Models you don't
+  route pass through to Ollama unchanged.
 - **The Ollama surface keeps working without Ollama.** `GET /models` and `GET /v1/models` list the
   routed llama.cpp models under the Ollama names clients ask for, `/api/version` reports
   `OLLAMA_COMPAT`, and `/api/show` answers for a routed model.
@@ -60,7 +60,8 @@ queue and the record keeping too.
   tokens, prompt and generation speed, how much of the prompt came from llama.cpp's cache, cold
   starts, and the upstream's own error message when something failed.
 - **It has a status page.** `/` shows the backends, the queue, the last 24 hours per model and the
-  recent jobs. It's plain HTML that refreshes itself.
+  recent jobs. It's plain HTML that refreshes itself. `/metrics` has the same numbers for
+  Prometheus.
 
 ```
  apps (Ollama API)                          ┌── llama-server (router)  models in LLAMA_ROUTES
@@ -210,10 +211,22 @@ Only inference endpoints take the GPU lane: `/api/chat`, `/api/generate`, `/api/
 passes straight through. The first rule that tells two jobs apart decides:
 
 1. Interactive before batch. Clients send `X-Priority: batch`; the default is `interactive`. A batch
-   job that has waited `BATCH_MAX_WAIT` seconds counts as interactive.
+   job that has waited `BATCH_MAX_WAIT` seconds counts as interactive. For apps that can't send the
+   header, see `PRIORITY_RULES` below.
 2. A job that has waited `AFFINITY_MAX_WAIT` seconds goes ahead of those that haven't, oldest first.
 3. A job for the model that ran last goes first.
 4. Otherwise, first in, first out.
+
+`PRIORITY_RULES` sets the priority of requests that come without `X-Priority`. It's a comma-separated
+list of `<match>=batch` or `<match>=interactive`, and the first match wins:
+
+- `ip:<address or CIDR>` matches the client address.
+- `ua:<text>` matches part of the `User-Agent`, ignoring case.
+- `model:<name>` matches the model the request asks for.
+
+For example, `ua:feedreader=batch,model:qwen3:4b=batch`. A header always beats a rule, and a rule
+the gateway can't parse stops it at startup. Behind a reverse proxy every request comes from the
+proxy's address, so use `ua:` there.
 
 ### Failures
 
@@ -238,12 +251,25 @@ passes straight through. The first rule that tells two jobs apart decides:
 | `format: {…schema…}` | `response_format: {type: json_schema, …}` |
 | `format: "json"` | `response_format: {type: json_object}` |
 | `think: false` | `chat_template_kwargs.enable_thinking: false` |
+| `think: true`, `"low"`, `"medium"`, `"high"` | `chat_template_kwargs.enable_thinking: true` |
+| `tools`, `tool_choice` | same names |
+| assistant `tool_calls`, arguments as an object | `tool_calls` with ids and arguments as a JSON string |
+| `role: tool` message, optional `tool_name` | `tool_call_id` of the earliest unanswered call, by name when given |
+| `keep_alive: 0` | `POST /models/unload` once the reply is sent |
 | `/api/generate` `system` + `prompt` | a chat with those two messages |
 
 Responses use Ollama's fields (`message.content` or `response`, `done_reason`, `eval_count`,
-`prompt_eval_count`, the durations), filled from llama.cpp's own timings. As with Ollama, `/api/*`
-streams unless the request says `"stream": false`. An empty `/api/generate` prompt, which Ollama
-clients send to preload a model, is answered without generating anything. `/api/tags` and `/api/ps`
+`prompt_eval_count`, the durations), filled from llama.cpp's own timings. llama.cpp's
+`reasoning_content` comes back as `message.thinking` (`thinking` for generate), and tool calls as
+`message.tool_calls` with object arguments. As with Ollama, `/api/*` streams unless the request says
+`"stream": false`. A streamed tool call arrives whole, in one chunk just before the last. Tool
+arguments that aren't valid JSON reach the client as `{}`; the raw text is kept with the call in
+`RUN_DB`.
+
+An empty `/api/generate` prompt or an `/api/chat` without messages, which Ollama clients send to
+load a model, is answered without generating anything. With `keep_alive: 0` it unloads the model
+instead and answers `done_reason: "unload"`. Other `keep_alive` values are ignored, since the router
+decides what stays loaded. A failed unload is noted in the run data and never fails the reply. `/api/tags` and `/api/ps`
 merge both backends. `/v1/*` requests for a routed model are forwarded with the model id rewritten,
 and `GET /models` and `GET /v1/models` list the routed models under the names clients ask for.
 
@@ -261,6 +287,8 @@ and show returns a minimal entry for a routed model; other Ollama paths answer 5
 | `EMBED_ROUTES` | empty | `ollama-name=llama-id` pairs for `/api/embed` |
 | `PORT` | `11435` | listen port |
 | `OLLAMA_COMPAT` | `0.12.0` | the version string `/api/version` reports |
+| `PRIORITY_RULES` | empty | priority for requests without `X-Priority`, see [Queue order](#queue-order) |
+| `API_KEY` | empty | when set, requests need it, see [Security](#security) |
 | `RETRIES` | `2` | retries after an upstream 5xx or connection error |
 | `RECOVER_WAIT` | `180` | seconds to wait for Ollama to come back before a retry |
 | `LOAD_POLL` | `5` | seconds between checks while llama.cpp is loading a model |
@@ -281,10 +309,11 @@ and show returns a minimal entry for a routed model; other Ollama paths answer 5
 | `GET /` | the status page |
 | `GET /_status.json` | the same data as JSON |
 | `GET /_queue` | queue state and counters |
+| `GET /metrics` | Prometheus metrics: jobs, tokens and cold starts per model, wait and run time histograms, queue depth |
 | `POST /_unload?model=…` | ask Ollama to unload a model |
 | `GET /models`, `GET /v1/models` | routed models under the names clients ask for |
 | `GET /api/version` | `OLLAMA_COMPAT` |
-| `POST /api/show` | a minimal model entry for a routed model |
+| `POST /api/show` | a minimal model entry for a routed model, with the `tools` capability |
 
 ### Run data
 
@@ -307,8 +336,15 @@ Writing to the database never raises, so recording can't make a request fail.
 
 ## Security
 
-There's no authentication, and Ollama and `llama-server` don't have any by default either. Keep the
-gateway on localhost or your LAN, or put an authenticating reverse proxy in front of it.
+There's no authentication unless you set `API_KEY`, and Ollama and `llama-server` don't have any by
+default either. Without a key, keep the gateway on localhost or your LAN.
+
+With `API_KEY` set, every request needs `Authorization: Bearer <key>` or `X-API-Key: <key>` and gets
+a 401 without it. The read-only pages stay open: `GET /`, `/_status.json`, `/_queue` and `/metrics`.
+They show timings, queue state and model names but never prompt text, and a browser can't send a
+key. The status page hides its unload buttons while a key is set. The gateway doesn't pass the key
+on to Ollama or llama.cpp. It travels in plain text, so put TLS in front of the gateway on any
+network you don't trust.
 
 With `RUN_DB` set, prompts and responses are stored in plain text. Set `RUN_PROMPTS=0` if that's not
 something you want on disk.
