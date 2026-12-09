@@ -542,6 +542,7 @@ class LlamaRouteCase(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=10) as r:
             d = json.load(r)
         self.assertEqual(d["details"]["format"], "gguf")
+        self.assertIn("tools", d["capabilities"])        # clients that check before sending tools
 
     def test_model_list_uses_client_names(self):
         for path in ("/models", "/v1/models"):

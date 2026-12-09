@@ -971,7 +971,7 @@ class H(BaseHTTPRequestHandler):
                                          "details": {"parent_model": "", "format": "gguf", "family": "",
                                                      "families": [], "parameter_size": "",
                                                      "quantization_level": ""},
-                                         "model_info": {}, "capabilities": ["completion"]})
+                                         "model_info": {}, "capabilities": ["completion", "tools"]})
         if self.path == "/_queue":
             now = time.time()
             with cv:
