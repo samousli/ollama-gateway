@@ -546,13 +546,13 @@ class LlamaRouteCase(unittest.TestCase):
         self.assertEqual(lines[-1]["eval_duration"], 80_000_000)
 
     def test_every_job_is_recorded_in_sqlite(self):
-        self.chat({"model": "qwen3.6:35b", "stream": False, "messages": [{"role": "user", "content": "hi"}]})
-        # the row is written after the response is sent; filter to a successful one because the
-        # empty-reply test in this class also writes rows, asynchronously, to the same database
-        # filter by backend as well: the embed test in this class writes llama-embed rows to the same database
+        # other tests in this class write rows to the same database after their responses are sent,
+        # so find this request's row by its prompt
+        self.chat({"model": "qwen3.6:35b", "stream": False,
+                   "messages": [{"role": "user", "content": "marker-every-job"}]})
         rows = self.wait_rows("SELECT model, backend, path, prio, status, result, tokens_in, tokens_out "
-                              "FROM runs WHERE result = 'ok' AND backend = 'llama' AND path = '/api/chat' "
-                              "ORDER BY id DESC LIMIT 1")
+                              "FROM runs JOIN calls ON calls.run_id = runs.id "
+                              "WHERE calls.prompt LIKE '%marker-every-job%'")
         self.assertTrue(rows, "no run row written")
         model, backend, path, prio, status, result, tin, tout = rows[-1]
         self.assertEqual((model, backend, path, result), ("qwen3.6:35b", "llama", "/api/chat", "ok"))
