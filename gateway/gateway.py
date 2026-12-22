@@ -16,16 +16,65 @@ Speaks the Ollama API on the front, so clients only change their base URL.
   model the router has not loaded is a cold start, shown as "loading model" in the queue.
 - GET /metrics is Prometheus text. GET / is the status page, GET /_status.json its data, GET /_queue the queue state.
 """
-import collections, datetime, hmac, http.client, ipaddress, json, os, select, socket, sqlite3, threading, time, itertools
+import collections, datetime, hmac, http.client, secrets, ipaddress, json, os, select, socket, sqlite3, threading, time, itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 UP = urlparse(os.environ.get("UPSTREAM", ""))              # Ollama; empty = no Ollama in the path
 LLAMA = urlparse(os.environ.get("LLAMA_UPSTREAM", ""))      # llama.cpp server, OpenAI API; empty = disabled
-ROUTES = dict(x.split("=", 1) for x in os.environ.get("LLAMA_ROUTES", "").split(",") if "=" in x)
 EMBED = urlparse(os.environ.get("EMBED_UPSTREAM", ""))         # a llama.cpp server in embedding mode
 EMBED_ROUTES = dict(x.split("=", 1) for x in os.environ.get("EMBED_ROUTES", "").split(",") if "=" in x)
-# Ollama model name -> llama.cpp model id. The Ollama names stay authoritative for clients.
+
+
+class Backend:
+    """An OpenAI-compatible server behind some routes. router=True is llama.cpp's model router (status, unload);
+    router=False is a single-model server (Strata) with no model switching. key adds a bearer token to every call;
+    think_default=False sends enable_thinking: false on chat requests that do not say."""
+    def __init__(self, url, key=None, router=True, think_default=None):
+        self.url, self.key, self.router, self.think_default = urlparse(url), key, router, think_default
+        if url and (self.url.scheme not in ("http", "https") or not self.url.hostname or self.url.username is not None):
+            raise ValueError("use an HTTP(S) backend URL without credentials")
+        self.hostname = self.url.hostname
+        self.port = self.url.port or (443 if self.url.scheme == "https" else 80)
+
+    def conn(self, timeout):
+        cls = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
+        c = cls(self.hostname, self.port, timeout=timeout)
+        if self.key:
+            plain = c.request
+            c.request = lambda m, p, b=None, h=None, **kw: plain(m, p, b, {**{k: v for k, v in (h or {}).items() if k.lower() != "authorization"},
+                                                               "Authorization": "Bearer " + self.key}, **kw)
+        return c
+
+    def request(self, method, path, body, headers, timeout):
+        c = self.conn(timeout)
+        c.request(method, path, body, headers)
+        return c, c.getresponse()
+
+
+def load_backends():
+    """'llama' is LLAMA_UPSTREAM. LLAMA_BACKENDS adds named ones as JSON, e.g.
+    {"strata": {"url": "http://strata:8080", "key_file": "/run/secrets/strata_key", "router": false, "think": false}};
+    key_env names an environment variable instead of a file. Keys are read once, at start."""
+    out = {"llama": Backend(os.environ.get("LLAMA_UPSTREAM", ""))}
+    for name, c in json.loads(os.environ.get("LLAMA_BACKENDS") or "{}").items():
+        key = c.get("key") or (os.environ[c["key_env"]] if c.get("key_env") else None)
+        if c.get("key_file"):
+            key = open(c["key_file"]).read()
+        out[name] = Backend(c["url"], (key or "").strip() or None, c.get("router", True), c.get("think"))
+    return out
+
+
+BACKENDS = load_backends()
+LLAMA = BACKENDS["llama"].url
+# Ollama model name -> backend model id; "name=id@backend" picks a LLAMA_BACKENDS entry, else "llama".
+# The Ollama names stay authoritative for clients.
+ROUTES, ROUTE_BACKEND = {}, {}
+for _x in os.environ.get("LLAMA_ROUTES", "").split(","):
+    if "=" in _x:
+        _name, _target = _x.split("=", 1)
+        ROUTES[_name], _, _b = _target.partition("@")
+        ROUTE_BACKEND[_name] = BACKENDS[_b or "llama"]
 PORT = int(os.environ.get("PORT", "11435"))
 # What /api/version reports. Clients use it to decide whether the server is "Ollama enough"; the API
 # here is the subset they actually call, so a mid-2025 Ollama version is the honest claim.
@@ -38,7 +87,7 @@ QUEUE_TIMEOUT = int(os.environ.get("QUEUE_TIMEOUT", "3600"))
 AFFINITY_MAX_WAIT = int(os.environ.get("AFFINITY_MAX_WAIT", "120"))   # after this wait a job outranks same-model affinity
 LOAD_POLL = float(os.environ.get("LOAD_POLL", "5"))   # seconds between asks while llama.cpp says "Loading model"
 RUN_DB = os.environ.get("RUN_DB", "")                     # sqlite file for run data; empty = disabled
-RUN_PROMPTS = os.environ.get("RUN_PROMPTS", "1") != "0"    # keep prompt and response text next to each row
+RUN_PROMPTS = os.environ.get("RUN_PROMPTS", "0") == "1"    # keep prompt and response text next to each row
 RUN_PROMPT_MAX = int(os.environ.get("RUN_PROMPT_MAX", "32768"))   # characters kept per field
 RUN_KEEP_DAYS = int(os.environ.get("RUN_KEEP_DAYS", "90"))
 LOG_STDOUT = os.environ.get("LOG_STDOUT", "1") != "0"     # one JSON line per job and event, for `docker logs`
@@ -63,7 +112,7 @@ def parse_rules(spec):
 PRIORITY_RULES = parse_rules(os.environ.get("PRIORITY_RULES", ""))
 API_KEY = os.environ.get("API_KEY", "")                   # empty = no auth
 # Read-only pages: timings and model names, never prompt text, and a browser cannot attach a bearer token.
-OPEN_PATHS = ("/", "/_status", "/_status.json", "/_queue", "/metrics", "/_ui")
+OPEN_PATHS = ("/", "/_status", "/_status.json", "/_diagnostics.json", "/_queue", "/metrics", "/_ui")
 # Only inference endpoints take the GPU lane. /v1/models and everything else pass straight through.
 EMBED_PATHS = ("/api/embed", "/api/embeddings", "/v1/embeddings")
 GPU = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -81,6 +130,13 @@ COLS = ("ts", "model", "backend", "path", "prio", "wait_s", "run_s", "status", "
         "retries", "tokens_in", "tokens_out", "gen_tps", "prompt_tps", "note",
         "cache_n", "prompt_ms", "gen_ms", "cold")
 COL_TYPES = {"note": "TEXT", "cache_n": "INTEGER", "prompt_ms": "REAL", "gen_ms": "REAL", "cold": "INTEGER"}
+
+
+TRACE_TYPES = {"request_id": "TEXT", "repeat_of": "TEXT", "repeat_ms": "INTEGER", "stream": "INTEGER",
+               "attempts": "INTEGER", "connect_ms": "INTEGER", "headers_ms": "INTEGER", "output_ms": "INTEGER",
+               "total_ms": "INTEGER", "client_status": "INTEGER", "failure": "TEXT"}
+COL_TYPES.update(TRACE_TYPES)
+COLS += tuple(TRACE_TYPES)
 
 
 def run_db():
@@ -196,7 +252,9 @@ def metrics_text():
 
 def record(row):
     """Never raises: logging must not fail a request."""
-    log_line("run", {c: row.get(c) for c in COLS})
+    if not RUN_PROMPTS and row.get("note"):
+        row["note"] = row.get("failure") or "diagnostic"
+    log_line("run", {c: row.get(c) for c in COLS if c != "note"})
     try:
         observe(row)
     except Exception:
@@ -268,6 +326,7 @@ def priority(header, peer, ua, model):
 
 def event(kind, **detail):
     """Session log: what the gateway itself did, as opposed to what it served."""
+    detail = {k: v for k, v in detail.items() if k in ("model", "was", "now", "seconds", "retries", "affinity_max_wait")}
     log_line(kind, {"ts": time.time(), **detail})
     db = run_db()
     if db is None:
@@ -301,16 +360,64 @@ def client_gone(sock):
     return False
 
 
+# Only keyed digests live in this process. No payload, digest or matching key reaches the report.
+_match_key = secrets.token_bytes(32)
+_recent_requests = collections.OrderedDict()
+
+
+def possible_repeat(path, body, request_id, caller):
+    scope = json.dumps([caller, path]).encode()
+    mac = hmac.new(_match_key, scope, "sha256")
+    mac.update(body)
+    digest = mac.digest()
+    with cv:
+        now = time.monotonic()
+        while _recent_requests and now - next(iter(_recent_requests.values()))[0] > 300:
+            _recent_requests.popitem(last=False)
+        prev = _recent_requests.pop(digest, None)
+        _recent_requests[digest] = (now, request_id)
+        if len(_recent_requests) > 2048:
+            _recent_requests.popitem(last=False)
+    return (prev[1], round(1000 * (now - prev[0]))) if prev else (None, None)
+
+
 class Ticket:
     """One GPU job, from queue entry to its run row. state: waiting -> running, or loading while the backend
     reads the model; m is the job's slice of the run row, filled in as the job learns it."""
-    def __init__(self, model, prio, path):
+    def __init__(self, model, prio, path, body, arrival, caller=None):
         self.model, self.prio, self.path = model, prio, path
-        self.t, self.n = time.time(), next(seq)
+        self.t, self.started = arrival
+        self.n = next(seq)
+        self.stage = "queued"
         self.state = "waiting"
         self.llama = ROUTES.get(model) if routed(model) else None
-        self.m = {"retries": 0}
+        self.backend = backend_of(model)
+        rid = secrets.token_hex(12)
+        self.m = {"request_id": rid, "retries": 0, "attempts": 0}
+        if body:
+            self.m["repeat_of"], self.m["repeat_ms"] = possible_repeat(path, body, rid, caller)
         self.bad_args = []                                   # raw tool arguments: calls table only, never the public note
+
+    def elapsed(self):
+        return round((time.monotonic() - self.started) * 1000)
+
+    def connect(self, conn):
+        self.stage = "connecting"
+        self.m["attempts"] += 1
+        for key in ("failure", "connect_ms", "headers_ms", "status"):
+            self.m.pop(key, None)
+        conn.connect()
+        self.m["connect_ms"] = self.elapsed()
+        self.stage = "awaiting headers"
+
+    def headers(self, r):
+        self.m.update(headers_ms=self.elapsed(), status=r.status)
+        self.stage = "awaiting output"
+
+    def output(self):
+        if "output_ms" not in self.m:
+            self.m["output_ms"] = self.elapsed()
+            self.stage = "delivering"
 
     def bad_tool_args(self, bad):
         if bad:
@@ -337,7 +444,7 @@ def acquire(tk, sock):
                 waiting.remove(tk); running = tk; tk.state = "running"
                 return "ok"
             if client_gone(sock):
-                waiting.remove(tk); cv.notify_all(); stats["aborted"] += 1
+                waiting.remove(tk); cv.notify_all()
                 event("queued_client_gone", model=tk.model)
                 return "gone"
             if time.time() > deadline:
@@ -366,18 +473,16 @@ def ollama_conn(timeout):
     return http.client.HTTPConnection(UP.hostname, UP.port or 80, timeout=timeout)
 
 
-def llama_conn(timeout):
-    return http.client.HTTPConnection(LLAMA.hostname, LLAMA.port or 80, timeout=timeout)
+def backend_of(model):
+    return ROUTE_BACKEND.get(model, BACKENDS["llama"])
 
 
-def llama_upstream(method, path, body, headers, timeout):
-    c = http.client.HTTPConnection(LLAMA.hostname, LLAMA.port or 80, timeout=timeout)
-    c.request(method, path, body, headers)
-    return c, c.getresponse()
+def llama_upstream(method, path, body, headers, timeout, backend=None):
+    return (backend or BACKENDS["llama"]).request(method, path, body, headers, timeout)
 
 
 def routed(model):
-    return bool(LLAMA.hostname) and model in ROUTES
+    return bool(backend_of(model).hostname) and model in ROUTES
 
 
 def iso_now():
@@ -482,15 +587,25 @@ def unload_requested(req):
     return req.get("keep_alive") in (0, "0", "0s", "0m", "0h")
 
 
-def llama_unload(llama_id):
-    """Ask the router to drop a model, as Ollama does for keep_alive 0. Returns a note on failure, else None."""
+def llama_unload(llama_id, backend=None):
+    """Ask the router to drop a model, as Ollama does for keep_alive 0. Returns a note on failure, else None.
+    A single-model backend has nothing to unload."""
+    if backend and not backend.router:
+        return None
     try:
         c, r = llama_upstream("POST", "/models/unload", json.dumps({"model": llama_id}).encode(),
-                              {"Content-Type": "application/json"}, 30)
+                              {"Content-Type": "application/json"}, 30, backend)
         raw = r.read(); c.close()
         return None if r.status == 200 else f"unload failed: {upstream_error(r.status, raw)}"
     except Exception as e:
         return f"unload failed: {e}"
+
+
+def default_thinking(kw, backend):
+    """Backends with think_default False run without thinking unless the request says (llama.cpp --reasoning-budget 0)."""
+    if backend and backend.think_default is False:
+        kw.setdefault("enable_thinking", False)
+    return kw
 
 
 def to_openai(body, stream):
@@ -510,13 +625,14 @@ def to_openai(body, stream):
             out[dst] = o[src]
     fmt = body.get("format")
     if isinstance(fmt, dict):
-        out["response_format"] = {"type": "json_schema", "json_schema": {"schema": fmt}}
+        out["response_format"] = {"type": "json_schema", "json_schema": {"name": "response", "schema": fmt}}
     elif fmt == "json":
         out["response_format"] = {"type": "json_object"}
     kw = dict(body.get("chat_template_kwargs") or {})
     think = body.get("think")
     if think is not None:                     # true or a level ("low"/"medium"/"high") turns it on
         kw["enable_thinking"] = think is not False
+    default_thinking(kw, backend_of(body.get("model")))
     if kw:
         out["chat_template_kwargs"] = kw
     return out
@@ -589,14 +705,30 @@ def ollama_reply(kind, model, text, done, f=None, finish=None, wall=None, thinki
 
 def router_models():
     """The router's model list, or [] when it cannot be asked. One fetch, shared by everything below."""
-    if not LLAMA.hostname:
-        return []
+    out = []
+    for b in BACKENDS.values():
+        if b.hostname:
+            try:
+                out += backend_models(b)
+            except Exception:
+                pass
+    return out
+
+
+def backend_models(b):
+    """One backend's /v1/models list. A single-model server has no status, so a model it lists is loaded."""
+    c, r = b.request("GET", "/v1/models", None, {}, 10)
     try:
-        c, r = llama_upstream("GET", "/v1/models", None, {}, 10)
-        d = json.loads(r.read() or b"{}"); c.close()
-        return d.get("data") or []
-    except Exception:
-        return []
+        if r.status != 200:
+            raise ValueError(f"model list HTTP {r.status}")
+        d = json.loads(r.read() or b"{}")
+    finally:
+        c.close()
+    models = d.get("data") or []
+    if not b.router:
+        for m in models:
+            m.setdefault("status", {"value": "loaded"})
+    return models
 
 
 def llama_status(llama_id):
@@ -621,7 +753,7 @@ def wait_alive():
 
 # ---------- status page ----------
 # One read-only page: backends, the queue, the last 24 hours from the run db, and recent jobs.
-STATUS_HTML = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+STATUS_HTML = """<!doctype html><html lang="en"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ollama gateway</title>
 <style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--mut:#777;--line:#e3e3e3;--ok:#0a6;--bad:#c33;--warn:#b80}
@@ -642,11 +774,27 @@ td.n,th.n{text-align:right}
 .mut{color:var(--mut)}.err{color:var(--bad)}.warn{color:var(--warn)}.run{color:var(--ok);font-weight:600}
 .note{color:var(--mut);font-size:12px;white-space:normal;max-width:420px}
 button{font:inherit;font-size:12px}
+.actions{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0}
+.actions a{color:inherit;text-underline-offset:3px}
+.actions select{font:inherit;padding:5px}
+#traces{font-size:13px}
+#traces th{position:sticky;top:0;background:var(--bg)}
+#traces caption{text-align:left;padding:6px;color:var(--mut)}
+#traces code{font-size:12px}
+.timeline{max-height:26rem;border:1px solid var(--line);border-radius:8px}
+.timeline:focus-visible{outline:2px solid currentColor}
 </style>
 <h1>ollama gateway</h1>
 <div class=sub id=sub>loading…</div>
 <div class=cards id=cards></div>
 <h2>Queue</h2><div class=wrap><table id=queue></table></div>
+<h2 id=trace-title>Request delivery</h2>
+<div class=actions><label>Show <select id=filter><option value=all>All requests</option><option value=issues>Failures and disconnects</option><option value=retries>Retries and repeats</option></select></label>
+<a href="/_diagnostics.json" download="gateway-diagnostics.json">Download sanitized JSON</a><span id=count class=mut></span></div>
+<div class=sub>Latest 50 jobs. Times are milliseconds from arrival, including queueing and retries. Connect and headers refer to the last attempt.
+First output means content for translated streams, or the first data received for other responses. A repeat is a possible client retry, not proof.
+The download covers all recent jobs, without names, text, wall times or original IDs. Share the file, not a screenshot.</div>
+<div class="wrap timeline" role=region aria-labelledby=trace-title tabindex=0><table id=traces></table></div>
 <h2>Last 24 hours</h2><div class=wrap><table id=day></table></div>
 <h2>Recent jobs</h2><div class=wrap><table id=recent></table></div>
 <script>
@@ -654,13 +802,27 @@ const e=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;","
 const num=(v,d=1,u="")=>v==null?"<span class=mut>—</span>":(+v).toFixed(d)+u;
 const N=new Set(["calls","failed","wait","run","prompt t/s","gen t/s","cache","cold","waited","ran","in","out","age"]);
 function table(id,head,rows){document.getElementById(id).innerHTML=
- "<tr>"+head.map(h=>"<th"+(N.has(h)?" class=n":"")+">"+h+"</th>").join("")+"</tr>"+
+ (id=="traces"?"<caption>Delivery milestones in ms · missing values were not observed</caption>":"")+
+ "<tr>"+head.map(h=>"<th scope=col"+(N.has(h)?" class=n":"")+">"+h+"</th>").join("")+"</tr>"+
  (rows.length?rows.map(r=>"<tr>"+r.map((c,i)=>"<td"+(N.has(head[i])?" class=n":"")+">"+c+"</td>").join("")+"</tr>").join("")
   :"<tr><td class=mut colspan="+head.length+">nothing yet</td></tr>")}
 const state=s=>s=="running"?"<span class=run>running</span>":s=="loading"?"<span class=warn>loading model</span>":e(s);
 function result(j){
  const ok=j.result=="ok", r=ok?"ok":"<span class=err>"+e(j.result)+"</span>";
- return r+(j.note?"<div class=note>"+e(j.note)+"</div>":"")}
+ return r+(j.failure?"<div class=note>"+e(j.failure.replaceAll("_"," "))+"</div>":"")}
+let recent=[];
+const traceId=id=>id?"<code title='"+e(id)+"'>"+e(id.slice(0,10))+"</code>":"—";
+function traceTable(){
+ const mode=document.getElementById("filter").value;
+ const rows=recent.filter(j=>mode=="all"||(mode=="issues"?j.result!="ok":j.retries||j.repeat_of));
+ document.getElementById("count").textContent=rows.length+" of "+recent.length;
+ table("traces",["At","Request","Result","Upstream","Client","Wait","Connect","Headers","First output","Total","Attempts","Possible repeat of"],
+  rows.map(j=>[new Date(j.ts*1000).toLocaleTimeString(),traceId(j.request_id),result(j),
+   e(j.status??"—"),e(j.client_status??"—"),num(j.wait_s==null?null:j.wait_s*1000,0),num(j.connect_ms,0),
+   num(j.headers_ms,0),num(j.output_ms,0),num(j.total_ms,0),num(j.attempts,0),
+   j.repeat_of?traceId(j.repeat_of)+" +"+num(j.repeat_ms/1000,1,"s"):"—"]));
+}
+document.getElementById("filter").addEventListener("change",traceTable);
 function load(){
  fetch("/_status.json").then(r=>r.json()).then(d=>{
   const t=d.day&&d.day.totals, s=d.since_start;
@@ -673,9 +835,11 @@ function load(){
      (!d.auth&&b.unload?" <button data-m='"+e(m.name)+"'>unload</button>":"")+"</div>").join(""):"<div class=mut>no model loaded</div>")+
    "<div class=mut style='margin-top:6px'>"+e(b.detail)+"</div></div>").join("");
   const q=d.queue;
-  table("queue",["state","model","priority","age"],
-   (q.running?[[state(q.running.state),e(q.running.model),e(q.running.prio),q.running.age+"s"]]:[])
-    .concat(q.waiting.map((w,i)=>["waiting #"+(i+1),e(w.model),e(w.prio),w.age+"s"])));
+  table("queue",["state","request","stage","model","priority","age"],
+   (q.running?[[state(q.running.state),traceId(q.running.request_id),e(q.running.stage),e(q.running.model),e(q.running.prio),q.running.age+"s"]]:[])
+    .concat(q.waiting.map((w,i)=>["waiting #"+(i+1),traceId(w.request_id),e(w.stage),e(w.model),e(w.prio),w.age+"s"])));
+  recent=d.recent;
+  traceTable();
   table("day",["model","backend","calls","failed","wait","run","prompt t/s","gen t/s","cache","cold"],
    d.day?d.day.models.map(r=>[e(r.model),e(r.backend),r.calls,r.failed||"<span class=mut>0</span>",num(r.avg_wait,1,"s"),num(r.avg_run,1,"s"),
      num(r.prompt_tps),num(r.gen_tps),r.cache==null?"<span class=mut>—</span>":Math.round(r.cache*100)+"%",r.cold]):[]);
@@ -691,29 +855,33 @@ load();setInterval(load,5000);
 </script>"""
 
 
-def _get_json(url, timeout=3):
+def _get_json(url, timeout=3, backend=None):
     try:
-        c = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
+        c = backend.conn(timeout) if backend else http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
         c.request("GET", url.path or "/")
         r = c.getresponse()
-        body = r.read()
-        c.close()
-        return json.loads(body or b"{}")
+        try:
+            return json.loads(r.read() or b"{}") if r.status == 200 else None
+        finally:
+            c.close()
     except Exception:
         return None
 
 
 def job_view(t, now):
-    return {"model": t.model, "prio": t.prio, "path": t.path, "state": t.state, "age": round(now - t.t)}
+    return {"model": t.model, "prio": t.prio, "path": t.path, "state": t.state, "age": round(now - t.t),
+            "stage": t.stage, **{k: t.m.get(k) for k in TRACE_TYPES}}
 
 
 def backend_cards():
     cards = []
-    if LLAMA.hostname:
-        d = _get_json(urlparse(f"http://{LLAMA.hostname}:{LLAMA.port or 80}/v1/models"))
+    for name, b in BACKENDS.items():
+        if not b.hostname:
+            continue
+        d = _get_json(urlparse(f"http://{b.hostname}:{b.port}/v1/models"), backend=b)
         models = [{"name": m.get("id"), "state": (m.get("status") or {}).get("value", "")} for m in (d or {}).get("data", [])]
-        cards.append({"name": "llama.cpp", "ok": d is not None, "models": models,
-                      "detail": f"{LLAMA.hostname}:{LLAMA.port or 80}" + ("" if d is not None else " unreachable")})
+        cards.append({"name": "llama.cpp" if name == "llama" else name, "ok": d is not None, "models": models,
+                      "detail": f"{b.hostname}:{b.port}" + ("" if d is not None else " unreachable")})
     if UP.hostname:
         d = _get_json(urlparse(f"http://{UP.hostname}:{UP.port or 80}/api/ps"))
         models = [{"name": m.get("name"), "state": f"{(m.get('size_vram') or 0) / 1e9:.2f} GB in VRAM"}
@@ -757,18 +925,44 @@ def day_summary(hours=24):
     return {"hours": hours, "totals": totals, "models": models}
 
 
-def recent_jobs(limit=20):
+def visible_job(row):
+    # Legacy notes may contain raw upstream messages, including fragments of user input.
+    return {k: v for k, v in row.items() if k != "note"}
+
+
+def recent_jobs(limit=50):
     """The last jobs, from the db when there is one (it survives restarts), else from memory. Same row shape either way."""
     db = run_db()
     if db is not None:
         try:
             with DB_LOCK:
                 rows = db.execute(f"select {','.join(COLS)} from runs order by id desc limit ?", (limit,)).fetchall()
-            return [dict(zip(COLS, r)) for r in rows]
+            return [visible_job(dict(zip(COLS, r))) for r in rows]
         except Exception:
             pass
     with cv:
-        return list(history)[:limit]
+        return [visible_job(row) for row in list(history)[:limit]]
+
+
+FAILURES = {"queue_timeout", "client_disconnect", "upstream_disconnect", "upstream_timeout", "upstream_http",
+            "upstream_connection", "upstream_dns", "incomplete_stream", "stream_error", "empty_reply",
+            "invalid_reply", "invalid_request", "unknown_model", "gateway_error", "unauthorized"}
+
+
+def diagnostics():
+    rows = recent_jobs()
+    ids = {row["request_id"]: i for i, row in enumerate(rows, 1) if row.get("request_id")}
+    out = []
+    for i, row in enumerate(rows, 1):
+        item = {"id": i, "repeat_of": ids.get(row.get("repeat_of")),
+                "result": row["result"] if row.get("result") in ("ok", "failed", "empty", "client gone") else "unknown",
+                "failure": row.get("failure") if row.get("failure") in FAILURES else None}
+        for key in ("wait_s", "run_s", "status", "retries", "attempts", "connect_ms", "headers_ms",
+                    "output_ms", "total_ms", "client_status", "repeat_ms", "stream"):
+            value = row.get(key)
+            item[key] = value if isinstance(value, (int, float)) else None
+        out.append(item)
+    return {"version": 1, "requests": out}
 
 
 def status_json():
@@ -786,34 +980,118 @@ def _uptime():
     return f"{s // 3600}h{(s % 3600) // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
 
 
+def upstream_failure(exc):
+    if isinstance(exc, IncompleteStream):
+        return str(exc)
+    if isinstance(exc, TimeoutError):
+        return "upstream_timeout"
+    if isinstance(exc, socket.gaierror):
+        return "upstream_dns"
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected, http.client.IncompleteRead)):
+        return "upstream_disconnect"
+    return "upstream_connection"
+
+
+class ClientGone(Exception):
+    pass
+
+
+class IncompleteStream(Exception):
+    pass
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, f, *a): pass
 
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        if getattr(self, "ticket", None):
+            self.pending_status = code
+            self.send_header("X-Request-ID", self.ticket.m["request_id"])
+
+    def flush_headers(self):
+        try:
+            super().flush_headers()
+            if getattr(self, "ticket", None) and self.pending_status >= 200:
+                self.ticket.m["client_status"] = self.pending_status
+        except OSError as exc:
+            if getattr(self, "ticket", None):
+                raise ClientGone from exc
+            raise
+
+    def _write(self, data):
+        try:
+            self.wfile.write(data)
+        except OSError as exc:
+            if getattr(self, "ticket", None):
+                raise ClientGone from exc
+            raise
+
     def _fwd_headers(self):
         return {k: v for k, v in self.headers.items()
-                if k.lower() not in ("host", "connection", "x-priority", "content-length", "transfer-encoding")
+                if k.lower() not in ("host", "connection", "x-priority", "content-length", "transfer-encoding", "x-request-id")
                 and not (API_KEY and k.lower() in ("authorization", "x-api-key"))}
 
     def _send_json(self, code, obj):
         b = json.dumps(obj).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self._write(b)
 
     def _pipe(self, r):
         self.send_response(r.status)
         for k, v in r.getheaders():
-            if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+            if k.lower() not in ("transfer-encoding", "connection", "content-length", "x-request-id"):
                 self.send_header(k, v)
         self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
-        while True:
-            d = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
-            if not d: break
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(d), d)); self.wfile.flush()
-        self.wfile.write(b"0\r\n\r\n")
+        tk = self.ticket
+        sse = tk and r.status == 200 and r.getheader("Content-Type", "").startswith("text/event-stream")
+        if sse:
+            complete = False
+            for line in r:
+                if line.startswith(b"data:"):
+                    payload = line[5:].strip()
+                    if payload == b"[DONE]":
+                        complete = True
+                        if "output_ms" not in tk.m or tk.m.get("failure"):
+                            break
+                    elif payload:
+                        try:
+                            obj = json.loads(payload)
+                        except ValueError:
+                            obj = {}
+                            tk.m["failure"] = "stream_error"
+                        if obj.get("error") or obj.get("type") in ("error", "response.failed"):
+                            tk.m["failure"] = "stream_error"
+                        if obj.get("type") == "response.completed":
+                            complete = True
+                        for ch in obj.get("choices") or []:
+                            if ch.get("finish_reason"):
+                                complete = True
+                            delta = ch.get("delta") or {}
+                            if ch.get("text") or any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls")):
+                                tk.output()
+                        if obj.get("delta"):
+                            tk.output()
+                self._chunk(line)
+            if not complete or "output_ms" not in tk.m:
+                tk.m.setdefault("failure", "incomplete_stream")
+            if tk.m.get("failure"):
+                self._chunk(b'\n\ndata: {"error":{"message":"gateway: upstream stream interrupted","type":"upstream_error"}}\n\n')
+        else:
+            while True:
+                data = r.read1(65536)
+                if not data:
+                    break
+                if tk and r.status < 400:
+                    tk.output()
+                self._chunk(data)
+        if r.length and not (sse and tk.m.get("failure")):
+            raise http.client.IncompleteRead(b"")
+        self._write(b"0\r\n\r\n")
 
     def _chunk(self, b):
-        self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b)); self.wfile.flush()
+        self._write(b"%x\r\n%s\r\n" % (len(b), b))
 
     def _pipe_llama(self, r, model, kind, t_run):
         """OpenAI SSE stream -> Ollama NDJSON stream. Returns (timing fields from the last chunk, where
@@ -823,16 +1101,26 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
         last, finish, calls = {}, None, {}
+        terminal = False
         for raw in r:
             line = raw.strip()
             if not line.startswith(b"data:"): continue
-            try: d = json.loads(line[5:].strip())
-            except Exception: continue
+            if line[5:].strip() == b"[DONE]":
+                terminal = True
+                break
+            try:
+                d = json.loads(line[5:].strip())
+            except ValueError as exc:
+                raise IncompleteStream("stream_error") from exc
+            if not isinstance(d, dict) or d.get("error"):
+                raise IncompleteStream("stream_error")
             if d.get("timings") or d.get("usage"): last = d
             ch = (d.get("choices") or [{}])[0]
             finish = ch.get("finish_reason") or finish
             delta = ch.get("delta") or {}
             piece, think = delta.get("content") or "", delta.get("reasoning_content") or ""
+            if piece or think or delta.get("tool_calls"):
+                self.ticket.output()
             if piece or think:
                 self._chunk((json.dumps(ollama_reply(kind, model, piece, False, thinking=think)) + "\n").encode())
             for tc in delta.get("tool_calls") or []:
@@ -840,51 +1128,58 @@ class H(BaseHTTPRequestHandler):
                 fn = tc.get("function") or {}
                 c["name"] += fn.get("name") or ""
                 c["arguments"] += fn.get("arguments") or ""
+        if not (terminal or finish) or "output_ms" not in self.ticket.m:
+            raise IncompleteStream("incomplete_stream")
         bad = []
         if calls:
             tcs, bad = ollama_tool_calls([{"function": calls[k]} for k in sorted(calls)])
             self._chunk((json.dumps(ollama_reply(kind, model, "", False, tool_calls=tcs)) + "\n").encode())
         f = timing_fields(last)
         self._chunk((json.dumps(ollama_reply(kind, model, "", True, f, finish, time.time() - t_run)) + "\n").encode())
-        self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+        self._write(b"0\r\n\r\n")
         return f, bad
 
     def _embed(self, body):
         """Ollama /api/embed, Ollama /api/embeddings and OpenAI /v1/embeddings all land on the one
         llama.cpp embedding server, each answered in its own shape. Runs outside the GPU lane: the
         embedding server is its own process, so it does not queue behind a long chat job."""
+        tk = self.ticket
         try:
             d = json.loads(body or b"{}")
-        except Exception:
+            if not isinstance(d, dict):
+                raise ValueError
+        except ValueError:
+            tk.m["failure"] = "invalid_request"
             return self._send_json(400, {"error": "gateway: unparsable embed body"})
-        model = d.get("model", "")
+        model = tk.model
         target = EMBED_ROUTES.get(model)
         if target is None:
+            tk.m["failure"] = "unknown_model"
             return self._send_json(404, {"error": f"gateway: no embedding route for {model!r}"})
         out = json.dumps({"model": target, "input": d.get("input")}).encode()
-        t0 = time.time()
+        c = http.client.HTTPConnection(EMBED.hostname, EMBED.port or 80, timeout=120)
         try:
-            c = http.client.HTTPConnection(EMBED.hostname, EMBED.port or 80, timeout=120)
-            c.request("POST", "/v1/embeddings", out, {"Content-Type": "application/json"})
+            tk.connect(c)
+            c.request("POST", "/v1/embeddings", out, {"Content-Type": "application/json", "X-Request-ID": tk.m["request_id"]})
             r = c.getresponse()
+            tk.headers(r)
             raw = r.read()
+        finally:
             c.close()
-        except Exception as e:
-            record({"ts": t0, "model": model, "backend": "llama-embed", "path": "/api/embed", "prio": "batch",
-                    "wait_s": 0, "run_s": round(time.time() - t0, 2), "result": "failed", "retries": 0,
-                    "note": repr(e)[:200]})
-            return self._send_json(502, {"error": f"gateway: embed upstream failed: {e}"})
+        if r.status != 200:
+            tk.m["failure"] = "upstream_http"
+            return self._send_json(502, {"error": "gateway: embedding backend failed"})
         try:
             j = json.loads(raw or b"{}")
-            vecs = [row.get("embedding") for row in j.get("data") or []]
+            vecs = [row["embedding"] for row in j.get("data") or []]
             if not vecs:
-                raise ValueError(f"empty data: {raw[:120]!r}")
-        except Exception as e:
-            return self._send_json(502, {"error": f"gateway: bad embed reply: {e}"})
-        tokens = (j.get("usage") or {}).get("prompt_tokens")
-        record({"ts": t0, "model": model, "backend": "llama-embed", "path": self.path, "prio": "batch",
-                "wait_s": 0, "run_s": round(time.time() - t0, 2), "result": "ok", "retries": 0,
-                "status": r.status, "tokens_in": tokens})
+                raise ValueError
+            tokens = (j.get("usage") or {}).get("prompt_tokens")
+            tk.m["tokens_in"] = tokens
+        except (ValueError, KeyError, TypeError, AttributeError):
+            tk.m["failure"] = "invalid_reply"
+            return self._send_json(502, {"error": "gateway: bad embed reply"})
+        tk.output()
         if self.path == "/v1/embeddings":
             return self._send_json(200, {"object": "list", "model": model,
                                          "data": [{"object": "embedding", "index": i, "embedding": v}
@@ -898,11 +1193,15 @@ class H(BaseHTTPRequestHandler):
     def _models(self):
         """Model list for OpenAI-style clients, with ids renamed to the names clients ask for: the
         router calls its model qwen36-35b, everything else here knows it as qwen3.6:35b."""
-        try:
-            c, r = llama_upstream("GET", "/v1/models", None, {}, 10)
-            d = json.loads(r.read() or b"{}"); c.close()
-        except Exception as e:
-            return self._send_json(502, {"error": f"gateway: model list unavailable: {e}"})
+        d, errs = {"object": "list", "data": []}, []
+        for b in BACKENDS.values():
+            if b.hostname:
+                try:
+                    d["data"] += backend_models(b)
+                except Exception as e:
+                    errs.append(e)
+        if errs and not d["data"]:                       # one backend being down must not hide the others
+            return self._send_json(502, {"error": f"gateway: model list unavailable: {errs[0]}"})
         back = {v: k for k, v in ROUTES.items()}
         for m in d.get("data") or []:
             m["id"] = back.get(m.get("id"), m.get("id"))
@@ -947,18 +1246,34 @@ class H(BaseHTTPRequestHandler):
                    for given in (bearer, self.headers.get("X-API-Key") or ""))
 
     def handle_any(self):
+        self.ticket = None
+        arrival = time.time(), time.monotonic()
         if not self._authorized():
+            if self.path in GPU:
+                tk = self.ticket = Ticket("?", "interactive", self.path, None, arrival)
+                tk.m["failure"] = "unauthorized"
             b = b'{"error": "unauthorized"}'
             self.send_response(401); self.send_header("Content-Type", "application/json")
             self.send_header("WWW-Authenticate", "Bearer"); self.send_header("Content-Length", str(len(b)))
-            self.send_header("Connection", "close"); self.end_headers(); self.close_connection = True
-            return self.wfile.write(b)
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            try:
+                self.end_headers()
+                self._write(b)
+            except ClientGone:
+                pass
+            finally:
+                if self.ticket:
+                    self._finish(tk, tk.t, "failed", None, None, False)
+            return
         if self.path in ("/", "/_status"):
             b = STATUS_HTML.encode()
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); return self.wfile.write(b)
         if self.path == "/_status.json":
             return self._send_json(200, status_json())
+        if self.path == "/_diagnostics.json":
+            return self._send_json(200, diagnostics())
         if self.path == "/metrics":
             b = metrics_text().encode()
             self.send_response(200); self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -998,11 +1313,9 @@ class H(BaseHTTPRequestHandler):
             with cv:
                 return self._send_json(200, {
                     "running": running and job_view(running, now), "waiting": [job_view(t, now) for t in waiting],
-                    "last_model": last_model, "recent": list(history), **stats})
+                    "last_model": last_model, "recent": [visible_job(row) for row in history], **stats})
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else None
-        if self.path in EMBED_PATHS and EMBED.hostname and EMBED_ROUTES:
-            return self._embed(body)
         hdr = self._fwd_headers()
         if body is not None: hdr["Content-Length"] = str(len(body))
         if self.path in ("/api/tags", "/api/ps") and ROUTES:
@@ -1010,7 +1323,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send_json(200, self._merged_tags() if self.path == "/api/tags" else self._merged_ps())
             except Exception as e:
                 return self._send_json(502, {"error": f"gateway merge: {e}"})
-        if self.path in ("/models", "/v1/models") and LLAMA.hostname:
+        if self.path in ("/models", "/v1/models") and any(b.hostname for b in BACKENDS.values()):
             return self._models()
         if not self.path.startswith(GPU):
             if not UP.hostname:
@@ -1024,39 +1337,84 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(req, dict): req = {}
         model = req.get("model")
         if not isinstance(model, str): model = "?"
-        tk = Ticket(model, priority(self.headers.get("X-Priority"), self.client_address[0],
-                                    self.headers.get("User-Agent"), model), self.path)
-        got = acquire(tk, self.connection)
-        if got == "gone": return
-        if got == "timeout": return self._send_json(503, {"error": "gateway: queue wait timed out"})
-        t_run, m, result, resp_text = time.time(), tk.m, "ok", None
+        embed = self.path in EMBED_PATHS and EMBED.hostname and EMBED_ROUTES
+        prio = "batch" if embed else priority(self.headers.get("X-Priority"), self.client_address[0],
+                                               self.headers.get("User-Agent"), model)
+        caller = (self.client_address[0], self.headers.get("User-Agent", ""))
+        tk = self.ticket = Ticket(model, prio, self.path.split("?", 1)[0], body, arrival, caller)
+        stream = False if embed else wants_stream(self.path, req)
+        tk.m["stream"] = int(stream)
+        if embed:
+            tk.m["backend"] = "llama-embed"
+        elif tk.llama:
+            tk.m["backend"] = next(name for name, backend in BACKENDS.items() if backend is tk.backend)
         kind = {"/api/chat": "chat", "/api/generate": "generate"}.get(self.path)
-        stream = wants_stream(self.path, req)
-        if tk.llama and not (kind and is_load_call(kind, req)):   # a load/unload call generates nothing to be cold for
-            st = llama_status(tk.llama)
-            m["cold"] = int(st is not None and st != "loaded")
-            if m["cold"]: tk.state = "loading"
+        result, resp_text, held, t_run = "failed", None, False, None
         try:
+            if embed:
+                t_run = time.time()
+                self._embed(body)
+                if not tk.m.get("failure"):
+                    result = "ok"
+                return
+            if not routed(model) and not UP.hostname:
+                tk.m["failure"] = "unknown_model"
+                return self._send_json(404, {"error": f"model {model!r} not found: no backend serves it"})
+            got = acquire(tk, self.connection)
+            if got == "gone":
+                raise ClientGone
+            if got == "timeout":
+                tk.m["failure"] = "queue_timeout"
+                return self._send_json(503, {"error": "gateway: queue wait timed out"})
+            held = True
+            t_run = time.time()
+            tk.stage = "checking model"
+            if tk.llama and tk.backend.router and not (kind and is_load_call(kind, req)):
+                st = llama_status(tk.llama)
+                tk.m["cold"] = int(st is not None and st != "loaded")
+                if tk.m["cold"]: tk.state = "loading"
             if tk.llama and kind:
                 result, resp_text = self._llama_ollama(tk, kind, req, stream, t_run)
             else:
                 result = self._passthrough(tk, body, hdr)
-        except OSError:                                      # client went away mid-response: abort upstream, do NOT retry
+        except ClientGone:
             result = "client gone"
-            m["note"] = m.get("note") or "client disconnected during the response"
-        except Exception as e:                               # a gateway bug: record it rather than call the job ok
-            result = "failed"
-            m["note"] = f"gateway error: {e!r}"[:300]
+            self.close_connection = True
+        except (OSError, http.client.HTTPException, IncompleteStream) as exc:
+            tk.m["failure"] = upstream_failure(exc)
+            self.close_connection = True
+            try:
+                if "client_status" not in tk.m:
+                    self._send_json(502, {"error": "gateway: upstream failed"})
+                elif stream and tk.llama and kind and tk.m["client_status"] == 200:
+                    self._chunk(b'{"error":"gateway: upstream stream interrupted"}\n')
+                    self._write(b"0\r\n\r\n")
+            except ClientGone:
+                pass
+        except Exception:
+            tk.m["failure"] = "gateway_error"
+            self.close_connection = True
+            if "client_status" not in tk.m:
+                self._send_json(500, {"error": "gateway: request failed"})
         finally:
             try:
                 self._finish(tk, t_run, result, body, resp_text, stream)
             finally:
-                release(tk)                                  # the lane must reopen whatever bookkeeping did
+                if held:
+                    release(tk)
 
     def _finish(self, tk, t_run, result, body, resp_text, stream):
         """Close out a job: load event, counters, run row, prompt text, in-memory history."""
         m = tk.m
-        run_s = time.time() - t_run
+        m["total_ms"] = tk.elapsed()
+        if result == "client gone":
+            m["failure"] = "client_disconnect"
+        elif result == "empty":
+            m["failure"] = "empty_reply"
+        elif result != "ok":
+            m.setdefault("failure", "upstream_http")
+        t_run = t_run if t_run is not None else time.time()
+        run_s = max(0, time.time() - t_run)
         if m.get("cold"):
             load_s = run_s - ((m.get("prompt_ms") or 0) + (m.get("gen_ms") or 0)) / 1000
             event("load", model=tk.model, seconds=round(load_s, 1))
@@ -1065,8 +1423,9 @@ class H(BaseHTTPRequestHandler):
         row = {"ts": tk.t, "model": tk.model, "backend": "llama" if tk.llama else "ollama", "path": tk.path,
                "prio": tk.prio, "wait_s": round(t_run - tk.t, 2), "run_s": round(run_s, 2), "result": result, **m}
         run_id = record(row)
-        save_call(run_id, extract_prompt(body), resp_text, {"path": tk.path, "model": tk.model, "stream": stream,
-                                                          **({"tool_args": tk.bad_args} if tk.bad_args else {})})
+        if RUN_PROMPTS and body and tk.m.get("backend") != "llama-embed":
+            save_call(run_id, extract_prompt(body), resp_text, {"path": tk.path, "model": tk.model, "stream": stream,
+                                                              **({"tool_args": tk.bad_args} if tk.bad_args else {})})
         with cv:
             history.appendleft(row)
 
@@ -1076,7 +1435,7 @@ class H(BaseHTTPRequestHandler):
         are ignored because the router decides what stays loaded."""
         unload = unload_requested(req)
         if is_load_call(kind, req):
-            note = unload and llama_unload(tk.llama)
+            note = unload and llama_unload(tk.llama, tk.backend)
             if note:
                 tk.m["note"] = note
             self._send_json(200, ollama_reply(kind, tk.model, "", True, finish="unload" if unload else "load"))
@@ -1084,7 +1443,7 @@ class H(BaseHTTPRequestHandler):
         try:
             return self._llama_complete(tk, kind, req, stream, t_run)
         finally:
-            note = unload and llama_unload(tk.llama)
+            note = unload and llama_unload(tk.llama, tk.backend)
             if note:
                 tk.m["note"] = "; ".join(filter(None, (tk.m.get("note"), note)))
 
@@ -1092,7 +1451,7 @@ class H(BaseHTTPRequestHandler):
         m = tk.m
         oai = json.dumps(to_openai(req if kind == "chat" else generate_as_chat(req), stream)).encode()
         for attempt in range(RETRIES + 1):
-            resp = self._call(tk, "/v1/chat/completions", oai, {"Content-Type": "application/json"}, llama_conn, None)
+            resp = self._call(tk, "/v1/chat/completions", oai, {"Content-Type": "application/json"}, tk.backend.conn, None)
             if resp is None:
                 return "client gone", None
             c, r, err = resp
@@ -1116,6 +1475,7 @@ class H(BaseHTTPRequestHandler):
             finally:
                 c.close()                                    # closing the upstream socket makes llama.cpp stop generating
             if not empty:
+                tk.output()
                 f = timing_fields(d)
                 m.update(f)
                 ch = (d.get("choices") or [{}])[0]
@@ -1140,10 +1500,12 @@ class H(BaseHTTPRequestHandler):
         if tk.llama and self.path.startswith("/v1/") and body:
             try:
                 j = json.loads(body); j["model"] = tk.llama
+                if self.path == "/v1/chat/completions":
+                    j["chat_template_kwargs"] = default_thinking(dict(j.get("chat_template_kwargs") or {}), tk.backend)
                 body = json.dumps(j).encode(); hdr["Content-Length"] = str(len(body))
             except Exception:
                 pass
-        resp = self._call(tk, self.path, body, hdr, llama_conn if tk.llama else ollama_conn, JOB_TIMEOUT)
+        resp = self._call(tk, self.path, body, hdr, tk.backend.conn if tk.llama else ollama_conn, JOB_TIMEOUT)
         if resp is None:
             return "client gone"
         c, r, err = resp
@@ -1156,11 +1518,11 @@ class H(BaseHTTPRequestHandler):
             self._pipe(r)
         finally:
             c.close()
-        return "ok"
+        return "failed" if r.status >= 400 or tk.m.get("failure") else "ok"
 
     def _send_raw(self, code, raw):
         self.send_response(code); self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        self.send_header("Content-Length", str(len(raw))); self.end_headers(); self._write(raw)
 
     def _call(self, tk, path, body, hdr, factory, timeout=None):
         """Send the request, retrying 5xx/connection errors while the upstream recovers. Returns (conn, resp, None),
@@ -1171,10 +1533,17 @@ class H(BaseHTTPRequestHandler):
         attempt = 0
         while True:
             holder = {}
+            cancelled = threading.Event()
             def work():
                 try:
                     c = factory(timeout); holder["c"] = c
-                    c.request(self.command, path, body, hdr); holder["r"] = c.getresponse()
+                    tk.connect(c)
+                    if cancelled.is_set():
+                        c.close()
+                        return
+                    c.request(self.command, path, body, {**hdr, "X-Request-ID": tk.m["request_id"]})
+                    holder["r"] = c.getresponse()
+                    tk.headers(holder["r"])
                 except Exception as e:
                     holder["e"] = e
             th = threading.Thread(target=work, daemon=True); th.start()
@@ -1182,7 +1551,14 @@ class H(BaseHTTPRequestHandler):
             while th.is_alive():                              # non-streaming calls only answer when finished: watch the client meanwhile
                 th.join(0.5)
                 if th.is_alive() and client_gone(self.connection):
-                    if holder.get("c"): holder["c"].close()
+                    cancelled.set()
+                    conn = holder.get("c")
+                    if conn and conn.sock:
+                        try:
+                            conn.sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        conn.close()
                     return None
                 if tk.state == "loading" and tk.llama and time.time() - probed > 2:
                     probed = time.time()
@@ -1205,11 +1581,15 @@ class H(BaseHTTPRequestHandler):
                         return None
                     continue
             else:
+                if holder.get("c"):
+                    holder["c"].close()
                 err = repr(holder.get("e"))
             if attempt == RETRIES:
+                tk.m["failure"] = "upstream_http" if r is not None else upstream_failure(holder["e"])
                 return None, None, err
             attempt += 1
             tk.m["retries"] += 1; stats["retried"] += 1
+            tk.stage = "retrying"
             if factory is ollama_conn:
                 wait_alive()
             else:
@@ -1220,7 +1600,8 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     ThreadingHTTPServer.daemon_threads = True
-    print(f"gateway :{PORT} -> {UP.geturl()}", flush=True)
+    print(f"gateway :{PORT}", flush=True)
     event("start", upstream=UP.geturl(), llama=LLAMA.geturl() or None, routes=ROUTES,
+          backends={n: b.url.geturl() for n, b in BACKENDS.items() if n != "llama"} or None,
           retries=RETRIES, affinity_max_wait=AFFINITY_MAX_WAIT, run_db=RUN_DB or None)
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

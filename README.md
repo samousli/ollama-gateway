@@ -251,7 +251,7 @@ seconds per call on CPU.
 
 ## Adapting it to your setup
 
-The whole gateway is `gateway/gateway.py`, about 900 lines. It was written to be read and changed,
+The whole gateway is `gateway/gateway.py`. It was written to be read and changed,
 by you or by a coding agent you point at it. Some places you're likely to touch:
 
 - **Queue order** is `Ticket.rank()`. It returns a tuple, and the smallest one runs next. Adding a
@@ -351,7 +351,8 @@ and show returns a minimal entry for a routed model; other Ollama paths answer 5
 |---|---|---|
 | `UPSTREAM` | empty | Ollama base URL; empty means no Ollama |
 | `LLAMA_UPSTREAM` | empty | llama.cpp server base URL; empty disables routing |
-| `LLAMA_ROUTES` | empty | `ollama-name=llama-id` pairs, comma separated |
+| `LLAMA_ROUTES` | empty | Comma-separated `alias=model-id` pairs. Use `alias=model-id@backend` for a named backend. |
+| `LLAMA_BACKENDS` | empty | JSON object of named OpenAI-compatible servers. See the Strata example below. |
 | `EMBED_UPSTREAM` | empty | llama.cpp server started with `--embedding` |
 | `EMBED_ROUTES` | empty | `ollama-name=llama-id` pairs for `/api/embed` |
 | `PORT` | `11435` | listen port |
@@ -367,7 +368,7 @@ and show returns a minimal entry for a routed model; other Ollama paths answer 5
 | `QUEUE_TIMEOUT` | `3600` | longest a job may wait in the queue before a 503 |
 | `RUN_DB` | empty | sqlite file for run data; empty turns recording off |
 | `LOG_STDOUT` | `1` | print each job and gateway event as one JSON line on stdout; `0` turns it off |
-| `RUN_PROMPTS` | `1` | store prompt and response text; `0` keeps only the numbers |
+| `RUN_PROMPTS` | `0` | Set `1` to store private prompt and response text in SQLite. |
 | `RUN_PROMPT_MAX` | `32768` | characters kept per text field |
 | `RUN_KEEP_DAYS` | `90` | rows older than this are pruned |
 
@@ -384,14 +385,34 @@ and show returns a minimal entry for a routed model; other Ollama paths answer 5
 | `GET /api/version` | `OLLAMA_COMPAT` |
 | `POST /api/show` | a minimal model entry for a routed model, with the `tools` capability |
 
+### Connect Strata
+
+Set these variables on the gateway. Mount the bearer key as a read-only secret file or specify `key_env` with the name of an environment variable instead of `key_file`. Use HTTPS on untrusted networks.
+
+```sh
+LLAMA_BACKENDS='{"strata":{"url":"https://inference.example.org","key_file":"/run/secrets/backend_token","router":false,"think":false}}'
+LLAMA_ROUTES='chat=local-model@strata'
+```
+
+Replace `local-model` with the ID from the server's `/v1/models`. Clients request `chat`. A single-model backend (`router: false`) does not receive router unload requests. `think: false` disables thinking unless the caller overrides it. The gateway names Ollama JSON schemas `response` for OpenAI-compatible servers that require a name.
+
+### Inspect a timeout or retry
+
+Open **Request delivery** on the status page. Match the response's `X-Request-ID` with the gateway log or upstream request. The gateway generates this ID instead of trusting a client-supplied value. The queue shows the stage of the active job. The table shows the last 50 completed jobs, including failures. Filter for failures or retries.
+
+Times are milliseconds from receipt of the request headers. Connect and headers refer to the last upstream attempt. First output measures the first content, reasoning or tool fragment detected in a chat stream. For a buffered response it measures when the reply is available, not when the model generated its first token. Total ends at the gateway, not at the client. A successful socket write does not prove that the client consumed the answer. A disconnect cannot tell you whether the client timed out.
+
+Attempts count upstream calls. **Possible repeat** links a new request to an identical path and body from the same immediate peer and user agent within five minutes. Matching uses a random process key and at most 2,048 in-memory entries. The gateway does not log or persist the peer, user agent, key or fingerprints. Clients behind the same proxy can still look alike. The gateway does not deduplicate them.
+
+For a public issue, choose **Download sanitized JSON** (`GET /_diagnostics.json`). The file contains relative timings, status codes, outcome categories, counters and report-local links for all recent rows. It excludes payloads, notes, headers, host and model names, wall times, fingerprints and original IDs. Review the file before sharing. Do not share the database, raw logs, status JSON or screenshots. Older rows lack the new milestones.
+
 ### Run data
 
 `RUN_DB` holds three tables. `runs` has one row per GPU job: `ts, model, backend, path, prio,
 wait_s, run_s, status, result, retries, tokens_in, tokens_out, gen_tps, prompt_tps, note, cache_n,
-prompt_ms, gen_ms, cold`. `calls` keeps the prompt and, for non-streamed calls, the response.
+prompt_ms, gen_ms, cold`. With explicit opt-in, `calls` keeps the prompt and, for translated non-streamed calls, the response.
 `events` is the gateway's own log: starts, model loads, swaps, empty replies and clients that gave
-up while queued. For Ollama backends only wait and run time are recorded, since their responses pass
-through untouched.
+up while queued. Ollama responses pass through with delivery timing but no model token counters.
 
 ```sql
 -- prompt speed and cache share per model and day
@@ -409,14 +430,13 @@ There's no authentication unless you set `API_KEY`, and Ollama and `llama-server
 default either. Without a key, keep the gateway on localhost or your LAN.
 
 With `API_KEY` set, every request needs `Authorization: Bearer <key>` or `X-API-Key: <key>` and gets
-a 401 without it. The read-only pages stay open: `GET /`, `/_status.json`, `/_queue` and `/metrics`.
+a 401 without it. The read-only pages stay open: `GET /`, `/_status.json`, `/_diagnostics.json`, `/_queue` and `/metrics`.
 They show timings, queue state and model names but never prompt text, and a browser can't send a
 key. The status page hides its unload buttons while a key is set. The gateway doesn't pass the key
 on to Ollama or llama.cpp. It travels in plain text, so put TLS in front of the gateway on any
 network you don't trust.
 
-With `RUN_DB` set, prompts and responses are stored in plain text. Set `RUN_PROMPTS=0` if that's not
-something you want on disk.
+`RUN_DB` records metadata by default. `RUN_PROMPTS=1` opts into plain-text storage. Protect the file. Disabling storage does not erase existing history.
 
 ## Other projects
 

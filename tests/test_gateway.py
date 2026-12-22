@@ -365,6 +365,148 @@ class ApiKey(GatewayCase):
         self.assertEqual(cm.exception.code, 401)
 
 
+STRATA_SEEN = []
+STRATA_KEY = "s3cret-test-key"
+
+
+class FakeStrata(BaseHTTPRequestHandler):
+    """Strata: one model, bearer key required, no router endpoints, no llama.cpp timings, only usage."""
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def _authed(self):
+        if self.headers.get("Authorization") == "Bearer " + STRATA_KEY:
+            return True
+        self._json(401, {"error": {"message": "bad key"}})
+    def do_GET(self):
+        if self._authed() and self.path == "/v1/models":
+            self._json(200, {"object": "list", "data": [{"id": "qwen4-35b-a3b-ud-q4_k_m", "object": "model"}]})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if not self._authed():
+            return
+        STRATA_SEEN.append({"path": self.path, "body": body, "auth_count": len(self.headers.get_all("Authorization"))})
+        if self.path == "/models/unload":
+            return self._json(404, {"error": "no router"})
+        if body.get("model") != "qwen4-35b-a3b-ud-q4_k_m":
+            return self._json(404, {"error": {"message": "unknown model"}})
+        js = (body.get("response_format") or {}).get("json_schema")
+        if js is not None and not js.get("name"):
+            return self._json(400, {"error": {"type": "invalid_request_error", "message": "response_format.json_schema needs a name"}})
+        msg = {"role": "assistant", "content": "from strata"}
+        if not body.get("stream"):
+            return self._json(200, {"choices": [{"message": msg, "finish_reason": "stop"}],
+                                    "usage": {"prompt_tokens": 9, "completion_tokens": 3}})
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+        for ev in ({"choices": [{"delta": {"content": "from strata"}}]},
+                   {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 9, "completion_tokens": 3}}):
+            b = b"data: " + json.dumps(ev).encode() + b"\n\n"
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
+        end = b"data: [DONE]\n\n"
+        self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(end), end)); self.wfile.flush()
+
+
+class StrataRouteCase(unittest.TestCase):
+    """qwen4:35b goes to a Strata-like server (bearer key from a file, model id rewritten, thinking off by
+    default) while qwen3.6:35b still goes to llama.cpp untouched."""
+    @classmethod
+    def setUpClass(cls):
+        cls.ll_port, cls.st_port, cls.gw_port = free_port(), free_port(), free_port()
+        cls.ll = ThreadingHTTPServer(("127.0.0.1", cls.ll_port), FakeLlama); cls.ll.daemon_threads = True
+        cls.st = ThreadingHTTPServer(("127.0.0.1", cls.st_port), FakeStrata); cls.st.daemon_threads = True
+        for srv in (cls.ll, cls.st):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        keyfile = os.path.join(tempfile.mkdtemp(), "key")
+        with open(keyfile, "w") as f: f.write(STRATA_KEY + "\n")
+        env = {**os.environ, "LLAMA_UPSTREAM": f"http://127.0.0.1:{cls.ll_port}",
+               "LLAMA_BACKENDS": json.dumps({"strata": {"url": f"http://127.0.0.1:{cls.st_port}", "key_file": keyfile,
+                                                        "router": False, "think": False}}),
+               "LLAMA_ROUTES": "qwen3.6:35b=qwen36-35b,qwen4:35b=qwen4-35b-a3b-ud-q4_k_m@strata",
+               "PORT": str(cls.gw_port), "RECOVER_WAIT": "5"}
+        cls.gw = subprocess.Popen([sys.executable, os.path.join(ROOT, "gateway", "gateway.py")], env=env, stdout=subprocess.DEVNULL)
+        for _ in range(50):
+            try: urllib.request.urlopen(f"http://127.0.0.1:{cls.gw_port}/_queue", timeout=1); break
+            except Exception: time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.gw.terminate(); cls.gw.wait(); cls.ll.shutdown(); cls.st.shutdown()
+
+    def setUp(self):
+        STRATA_SEEN.clear(); SEEN.clear()
+
+    def post(self, path, body):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.gw_port}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read().decode()
+
+    def get(self, path):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.gw_port}{path}", timeout=10) as r:
+            return json.load(r)
+
+    def test_chat_gets_key_model_rewrite_and_thinking_off(self):
+        out = json.loads(self.post("/api/chat", {"model": "qwen4:35b", "stream": False,
+                                                 "messages": [{"role": "user", "content": "hi"}]}))
+        self.assertEqual(out["message"]["content"], "from strata")
+        self.assertEqual((out["prompt_eval_count"], out["eval_count"]), (9, 3))     # from usage; Strata sends no timings
+        sent = STRATA_SEEN[-1]
+        self.assertEqual(sent["body"]["model"], "qwen4-35b-a3b-ud-q4_k_m")
+        self.assertIs(sent["body"]["chat_template_kwargs"]["enable_thinking"], False)
+        self.assertEqual(sent["auth_count"], 1)
+        self.assertEqual(SEEN, {})                                                   # llama.cpp was not asked
+
+    def test_format_schema_is_accepted(self):
+        out = json.loads(self.post("/api/chat", {"model": "qwen4:35b", "stream": False,
+                                                 "format": {"type": "object", "properties": {"a": {"type": "integer"}}},
+                                                 "messages": [{"role": "user", "content": "hi"}]}))
+        self.assertEqual(out["message"]["content"], "from strata")
+        self.assertEqual(STRATA_SEEN[-1]["body"]["response_format"]["json_schema"]["schema"]["type"], "object")
+
+    def test_unserved_model_is_404_at_once(self):
+        t0 = time.time()
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.post("/api/chat", {"model": "occamy", "stream": False, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(e.exception.code, 404)
+        self.assertIn("occamy", json.load(e.exception)["error"])
+        self.assertLess(time.time() - t0, 2)
+
+    def test_client_think_true_wins_over_the_default(self):
+        self.post("/api/chat", {"model": "qwen4:35b", "stream": False, "think": True,
+                                "messages": [{"role": "user", "content": "hi"}]})
+        self.assertIs(STRATA_SEEN[-1]["body"]["chat_template_kwargs"]["enable_thinking"], True)
+
+    def test_streaming_works(self):
+        lines = [json.loads(x) for x in self.post("/api/chat", {"model": "qwen4:35b", "messages": [{"role": "user", "content": "hi"}]}).splitlines() if x.strip()]
+        self.assertEqual("".join(l["message"]["content"] for l in lines), "from strata")
+        self.assertTrue(lines[-1]["done"])
+
+    def test_openai_passthrough_gets_the_same_treatment(self):
+        out = json.loads(self.post("/v1/chat/completions", {"model": "qwen4:35b", "messages": [{"role": "user", "content": "hi"}]}))
+        self.assertEqual(out["choices"][0]["message"]["content"], "from strata")
+        self.assertEqual(STRATA_SEEN[-1]["body"]["model"], "qwen4-35b-a3b-ud-q4_k_m")
+        self.assertIs(STRATA_SEEN[-1]["body"]["chat_template_kwargs"]["enable_thinking"], False)
+
+    def test_llama_routes_are_unchanged(self):
+        self.post("/api/chat", {"model": "qwen3.6:35b", "stream": False, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(SEEN["body"]["model"], "qwen36-35b")
+        self.assertNotIn("chat_template_kwargs", SEEN["body"])                      # no default thinking on llama routes
+        self.assertEqual(STRATA_SEEN, [])
+
+    def test_unload_does_not_reach_strata_and_models_list_both(self):
+        self.post("/api/chat", {"model": "qwen4:35b", "keep_alive": 0})
+        self.assertEqual(STRATA_SEEN, [])
+        names = {m["name"] for m in self.get("/api/tags")["models"]}
+        self.assertIn("qwen4:35b", names); self.assertIn("qwen3.6:35b", names)
+        self.assertIn("qwen4:35b", {m["id"] for m in self.get("/v1/models")["data"]})
+        self.assertIn("qwen4:35b", {m["name"] for m in self.get("/api/ps")["models"]})
+        self.assertTrue(all(c["ok"] for c in self.get("/_status.json")["backends"]))
+
+
 class LlamaRouteCase(unittest.TestCase):
     """Clients speak Ollama; the routed models are served by a llama.cpp OpenAI server."""
     ROUTES = "qwen3.6:35b=qwen36-35b,qwen3.5:4b=qwen35-4b"
@@ -377,7 +519,7 @@ class LlamaRouteCase(unittest.TestCase):
         for srv in (cls.ol, cls.ll):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
         cls.run_db = os.path.join(tempfile.mkdtemp(), "runs.db")
-        env = {**os.environ, "UPSTREAM": f"http://127.0.0.1:{cls.ol_port}", "RUN_DB": cls.run_db,
+        env = {**os.environ, "UPSTREAM": f"http://127.0.0.1:{cls.ol_port}", "RUN_DB": cls.run_db, "RUN_PROMPTS": "1",
                "EMBED_UPSTREAM": f"http://127.0.0.1:{cls.ll_port}", "EMBED_ROUTES": "embeddinggemma=embeddinggemma",
                "LLAMA_UPSTREAM": f"http://127.0.0.1:{cls.ll_port}", "LLAMA_ROUTES": cls.ROUTES,
                "PORT": str(cls.gw_port), "RECOVER_WAIT": "5", "LOAD_POLL": "0.2"}
