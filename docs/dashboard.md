@@ -1,7 +1,7 @@
 # Read the dashboard
 
 Open http://localhost:11435/ on the gateway host. If you mapped a different host port,
-use that port instead. The page refreshes every five seconds.
+use that port instead. Live status refreshes every five seconds.
 
 - **Backend cards** show model listings from OpenAI-compatible servers and loaded
   models from Ollama. A green embedding card shows configured routes, not a live health check.
@@ -10,9 +10,36 @@ use that port instead. The page refreshes every five seconds.
 - **Request delivery** shows the latest 50 completed jobs, including failures.
   Hover over a shortened request ID for the full value. Match it to the response's
   `X-Request-ID`. The gateway generates this ID instead of trusting an incoming value.
-- **Last 24 hours** uses [SQLite history](configuration.md#sqlite-history).
+- **Performance** uses [SQLite history](configuration.md#sqlite-history) when available.
   Without `RUN_DB`, recent jobs live in memory and disappear at restart.
 - **Recent jobs** shows per-request token counts, speeds, and cache use when available.
+
+## Performance
+
+The Performance panel refreshes every 30 seconds. Choose 1 hour, 6 hours, 24 hours,
+or 7 days. Each bar covers one of 12 equal intervals, oldest first. Choose **Trend**
+for the exact values or **By model** for model, backend, input size, and cache breakdowns.
+The numbers in parentheses are sample counts. `0/146 measured` means none of the 146
+eligible jobs provided that measurement.
+
+- Prompt and generation speeds are median tokens per second (t/s) across measured jobs.
+  The gateway prefers engine rates. Otherwise it divides evaluated tokens by the
+  corresponding engine duration, not total request time. Ollama durations are nanoseconds.
+- Time to first token (TTFT) measures milliseconds from arrival to the first streamed
+  content, reasoning, or tool fragment observed by the gateway. It includes queueing and
+  retries. P95 uses the nearest rank. Buffered replies have a first output time but
+  no observed TTFT. Older records without a TTFT measurement stay blank.
+- Coverage counts successful inference jobs. Embeddings, failures, and local load
+  acknowledgments are excluded. A usage-only response can supply token counts but not
+  throughput. Unknown cache usage is separate from zero hits. Input size uses reported
+  input tokens, not the configured context limit.
+- Without `RUN_DB`, only the latest 50 jobs are available. With SQLite, a window uses at
+  most the newest 50,000 eligible jobs and indicates when it hits this limit.
+  The legacy `day` field in `/_status.json` remains available to API clients.
+
+`GET /_performance.json?hours=24` accepts `1`, `6`, `24`, or `168`. This open monitoring
+endpoint includes model and backend names. Share only the sanitized diagnostics download,
+which includes numeric rates and TTFT but not those names.
 
 ## Read the timings
 
