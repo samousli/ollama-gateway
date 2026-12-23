@@ -783,11 +783,16 @@ def router_models():
 
 
 def listed_models(d):
-    """The models of a /v1/models reply. llama.cpp's router sends each status as an object; a plain string gets that shape too."""
-    models = (d or {}).get("data") or []
+    """The models of a /v1/models reply. llama.cpp's router sends each status as an object; a plain string gets that shape too.
+    An entry that is not an object is dropped, and a status of any other type counts as none."""
+    data = d.get("data") if isinstance(d, dict) else None
+    models = [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
     for m in models:
-        if isinstance(m.get("status"), str):
-            m["status"] = {"value": m["status"]}
+        status = m.get("status")
+        if isinstance(status, str):
+            m["status"] = {"value": status}
+        elif not isinstance(status, dict):
+            m.pop("status", None)
     return models
 
 

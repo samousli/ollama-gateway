@@ -565,6 +565,18 @@ class BackendFaultCase(unittest.TestCase):
         with urllib.request.urlopen(base + "/_status.json", timeout=20) as r:
             self.assertEqual([m["state"] for b in json.load(r)["backends"] for m in b.get("models", [])], ["loaded"])
 
+    def test_a_malformed_model_list_breaks_neither_jobs_nor_the_status_page(self):
+        class Malformed(FakeLlama):
+            def do_GET(self):
+                if self.path != "/v1/models": return super().do_GET()
+                body = json.dumps({"data": ["text", None, {"id": "qwen36-35b", "status": 1}, {"id": "b", "status": ["loaded"]}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        _, base = self.gateway(self.serve(Malformed), {"url": "http://127.0.0.1:1"})
+        for _ in range(2):
+            self.assertTrue(self.chat(base)["done"])
+        with urllib.request.urlopen(base + "/_status.json", timeout=20) as r:
+            self.assertEqual([m["name"] for b in json.load(r)["backends"] for m in b.get("models", [])], ["qwen36-35b", "b"])
+
     def test_a_key_that_is_not_one_line_stops_the_start_without_printing_it(self):
         gw, _ = self.gateway(self.serve(FakeLlama), {"url": "http://127.0.0.1:1", "key": "first-part\nsecond-part"})
         self.assertNotIn(gw.poll(), (None, 0))
