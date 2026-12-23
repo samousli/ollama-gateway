@@ -829,7 +829,10 @@ h1{font-size:17px;line-height:1.25}
 h2{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin-inline-end:auto}
 h2 small{font-weight:400;text-transform:none}
 h3{font-size:13px}
-header{display:grid;justify-items:start;gap:3px;margin-bottom:22px}
+header{display:grid;grid-template-columns:auto 1fr auto;align-items:baseline;gap:3px 14px;margin-bottom:22px}
+.filter{display:flex;align-items:center;gap:10px;justify-self:end;align-self:center}
+.filter button[aria-pressed=true]{text-decoration:underline;font-weight:600}
+@media(max-width:650px){header{grid-template-columns:1fr auto}.filter{grid-column:1/-1;gap:8px}}
 .head,.actions,.service{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .head{margin:32px 0 10px}
 button,select,.download{font:inherit;font-size:13px;color:inherit;cursor:pointer;background:transparent;
@@ -892,6 +895,7 @@ code{font:12px ui-monospace,monospace;color:var(--mut)}
 </style>
 <header>
 <h1>ollama gateway</h1><span id=sub>Connecting…</span>
+<div class=filter id=models-filter role=group aria-label="Models shown per endpoint"><span class=mut>Models</span><button data-mode=active aria-pressed=true>Active</button><button data-mode=all aria-pressed=false>All</button><button data-mode=none aria-pressed=false>None</button></div>
 </header>
 <main>
 <div id=cards></div>
@@ -1017,17 +1021,26 @@ function traceTable(){
    j.repeat_of?traceId(j.repeat_of)+" +"+num(j.repeat_ms/1000,1,"s"):"—"]));
 }
 document.getElementById("filter").addEventListener("change",traceTable);
+let modelMode=localStorage.getItem("modelMode")||"active";
+function paintMode(){for(const b of document.querySelectorAll("#models-filter button"))
+ b.setAttribute("aria-pressed",String(b.dataset.mode==modelMode));}
+document.getElementById("models-filter").addEventListener("click",ev=>{
+ const m=ev.target.dataset&&ev.target.dataset.mode;
+ if(!m)return; modelMode=m; localStorage.setItem("modelMode",m); paintMode(); load();});
+paintMode();
 function load(){
  fetch("/_status.json").then(r=>r.json()).then(d=>{
   const q=d.queue;
   const idle=!q.running&&!q.waiting.length;
   document.getElementById("sub").textContent=(idle?"Queue idle · ":"")+"Up "+d.uptime;
-  document.getElementById("cards").innerHTML=d.backends.map(b=>
-   "<article><div class=service><span aria-hidden=true class='dot "+(b.ok?"ok":"bad")+"'></span>"+
-   "<h3>"+e(b.name)+"</h3><small>"+e(b.detail)+"</small></div>"+
-   (b.models.length?b.models.map(m=>"<div>"+e(m.name)+" <span class=mut>"+e(m.state)+"</span>"+
-     (!d.auth&&b.unload?" <button data-m='"+e(m.name)+"'>Unload</button>":"")+"</div>").join(""):
-     b.ok?"<span class=mut>No model loaded</span>":"<span class=err>Unavailable</span>")+"</article>").join("");
+  document.getElementById("cards").innerHTML=d.backends.map(b=>{
+   const shown=modelMode=="none"?[]:b.models.filter(m=>modelMode=="all"||m.active!==false);
+   const body=shown.length?shown.map(m=>"<div>"+e(m.name)+" <span class=mut>"+e(m.state)+"</span>"+
+     (!d.auth&&b.unload&&m.active?" <button data-m='"+e(m.name)+"'>Unload</button>":"")+"</div>").join(""):
+     !b.ok?"<span class=err>Unavailable</span>":
+     modelMode=="none"?"":b.models.length?"<span class=mut>Nothing loaded</span>":"<span class=mut>No model loaded</span>";
+   return "<article><div class=service><span aria-hidden=true class='dot "+(b.ok?"ok":"bad")+"'></span>"+
+    "<h3>"+e(b.name)+"</h3><small>"+e(b.detail)+"</small></div>"+body+"</article>"}).join("");
   document.getElementById("queued").hidden=idle;
   table("queue",["State","Request","Stage","Model","Priority","Age"],
    (q.running?[[state(q.running.state),traceId(q.running.request_id),e(q.running.stage),e(q.running.model),e(q.running.prio),q.running.age+"s"]]:[])
@@ -1066,22 +1079,43 @@ def job_view(t, now):
 
 
 def backend_cards():
+    """One card per endpoint. A model is active when the backend reports it loaded.
+
+    llama.cpp gives every model a status, and a single-model server gives none, which
+    means the model it lists is loaded. Ollama only reports what is loaded through
+    /api/ps, so /api/tags supplies the installed models for the "all" view.
+    """
     cards = []
     for name, b in BACKENDS.items():
         if not b.hostname:
             continue
         d = _get_json(urlparse(f"http://{b.hostname}:{b.port}/v1/models"), backend=b)
-        models = [{"name": m.get("id"), "state": (m.get("status") or {}).get("value", "")} for m in (d or {}).get("data", [])]
+        models = []
+        for m in (d or {}).get("data", []):
+            state = (m.get("status") or {}).get("value", "")
+            models.append({"name": m.get("id"), "state": state, "active": state in ("", "loaded")})
         cards.append({"name": "llama.cpp" if name == "llama" else name, "ok": d is not None, "models": models,
                       "detail": f"{b.hostname}:{b.port}" + ("" if d is not None else " unreachable")})
     if UP.hostname:
-        d = _get_json(urlparse(f"http://{UP.hostname}:{UP.port or 80}/api/ps"))
-        models = [{"name": m.get("name"), "state": f"{(m.get('size_vram') or 0) / 1e9:.2f} GB in VRAM"}
-                  for m in (d or {}).get("models", [])]
-        cards.append({"name": "ollama", "ok": d is not None, "models": models, "unload": True,
-                      "detail": f"{UP.hostname}:{UP.port or 80}" + ("" if d is not None else " unreachable")})
+        base = f"http://{UP.hostname}:{UP.port or 80}"
+        ps_raw = _get_json(urlparse(base + "/api/ps"))
+        tags_raw = _get_json(urlparse(base + "/api/tags"))
+        ps = {m.get("name"): (m.get("size_vram") or 0) / 1e9 for m in (ps_raw or {}).get("models", [])}
+        models = []
+        for m in (tags_raw or {}).get("models", []):
+            loaded = m.get("name") in ps
+            models.append({"name": m.get("name"), "active": loaded,
+                           "state": f"{ps[m.get('name')]:.2f} GB in VRAM" if loaded
+                           else ((m.get("details") or {}).get("parameter_size") or "installed")})
+        listed = {m["name"] for m in models}
+        for n, gb in ps.items():
+            if n not in listed:
+                models.append({"name": n, "active": True, "state": f"{gb:.2f} GB in VRAM"})
+        reachable = ps_raw is not None or tags_raw is not None
+        cards.append({"name": "ollama", "ok": reachable, "models": models, "unload": True,
+                      "detail": base.removeprefix("http://") + ("" if reachable else " unreachable")})
     if EMBED.hostname:
-        models = [{"name": k, "state": f"-> {v}"} for k, v in EMBED_ROUTES.items()]
+        models = [{"name": k, "state": f"-> {v}", "active": True} for k, v in EMBED_ROUTES.items()]
         cards.append({"name": "llama.cpp embeddings", "ok": True, "models": models,
                       "detail": f"{EMBED.hostname}:{EMBED.port or 80}"})
     return cards

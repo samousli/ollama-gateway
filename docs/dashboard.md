@@ -12,6 +12,10 @@ use that port instead. Live status refreshes every five seconds.
   `X-Request-ID`. The gateway generates this ID instead of trusting an incoming value.
 - **Performance** uses [SQLite history](configuration.md#sqlite-history) when available.
   Without `RUN_DB`, recent jobs live in memory and disappear at restart.
+- **Models** switches each endpoint's model list between **Active** (loaded now),
+  **All** (installed or reported), and **None**. The choice is remembered in the browser.
+  Active models offer an unload button when `API_KEY` is unset. `/_status.json` marks
+  every model with `active`.
 - **Recent jobs** shows per-request token counts, speeds, and cache use when available.
 
 ## Performance
