@@ -107,15 +107,18 @@ Open http://localhost:11435/ or `http://<server-ip>:11435/` if you allow remote 
 Use the same address for Ollama clients. For OpenAI clients that expect a base URL ending
 in `/v1`, use `http://localhost:11435/v1`.
 
-The page refreshes every five seconds. Check backend status, the queue, and the last 50 jobs.
-Set `RUN_DB` for history across restarts and a 24-hour summary of throughput, cache use,
-and cold starts where the backend reports them.
+Check backend status, the queue, and the last 50 jobs every five seconds. The
+[Performance panel](docs/dashboard.md#performance) refreshes every 30 seconds and shows
+median prompt and generation speeds, time to first token, and sample counts.
+Set `RUN_DB` for history across restarts. Choose **By model** for a breakdown or
+**Trend** to compare intervals in the selected window.
 
 | Address | What you get |
 |---|---|
 | `/` | Dashboard |
 | `/_status.json` | Dashboard data, including backend addresses |
 | `/_queue` | Running and waiting requests, recent jobs, and counters |
+| `/_performance.json` | Throughput and latency by time, model, input size, and cache use |
 | `/_diagnostics.json` | Sanitized report for sharing |
 | `/metrics` | Prometheus metrics |
 
@@ -139,7 +142,7 @@ deduplicate requests or replay lost work after a restart.
 | OpenAI requests | Forwarded | Routed by model | Routed by model |
 | Model loading | Managed by Ollama | Gateway waits for the router | Managed by the server |
 | Named backend with a bearer key | No | Yes | Yes |
-| Model token and cache metrics | No | When reported | When reported |
+| Token rates | From evaluation durations | When reported or timed | When reported or timed |
 
 Streaming, tool calls, thinking, and JSON schemas depend on the model and backend.
 The gateway forwards routed OpenAI paths. It does not implement missing upstream APIs.

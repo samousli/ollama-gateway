@@ -21,7 +21,7 @@ strips both client key headers before forwarding requests and hides the dashboar
 unload buttons. Configure any [upstream credentials](backends/strata.md) separately.
 
 **The client key does not protect read-only monitoring.** Anyone who can reach the
-gateway can still read `/`, `/_status`, `/_status.json`, `/_queue`, `/_diagnostics.json`,
+gateway can still read `/`, `/_status`, `/_status.json`, `/_queue`, `/_performance.json`, `/_diagnostics.json`,
 and `/metrics`. The old `/_ui` address redirects to the dashboard. Operational data
 can reveal model names, backend addresses, request IDs, and activity patterns.
 
@@ -49,7 +49,7 @@ curl -fsS http://localhost:11435/_diagnostics.json -o gateway-diagnostics.json
 ```
 
 Review the file before posting. The report includes up to 50 recent jobs, even when a
-dashboard filter is active. It keeps relative timings, status codes, outcome categories,
+dashboard filter is active. It keeps relative timings, token rates, observed TTFT, status codes, outcome categories,
 attempts, and report-local repeat links. The JSON fields `wait_s` and `run_s` are seconds.
 Fields ending in `_ms` are milliseconds.
 

@@ -108,6 +108,7 @@ Support for each endpoint depends on the upstream. With routes configured,
 | path | what |
 |---|---|
 | `GET /`, `GET /_status` | [Dashboard](dashboard.md) |
+| `GET /_performance.json` | [Performance trends and sample counts](dashboard.md#performance). Optional `hours=1`, `6`, `24` (default), or `168`. |
 | `GET /_diagnostics.json` | [Sanitized report](privacy.md) for recent requests |
 | `GET /_status.json` | Dashboard data, including backend addresses and model names |
 | `GET /_queue` | queue state and counters |
@@ -130,12 +131,15 @@ run `PRAGMA table_info(runs);` in SQLite.
 - **runs** records the model, backend, path, priority, queue and run times, outcome,
   retries, token counts, speeds, cache usage, and cold starts where available.
   Delivery fields are `request_id`, `repeat_of`, `repeat_ms`, `stream`, `attempts`,
-  `connect_ms`, `headers_ms`, `output_ms`, `total_ms`, `status` (upstream),
+  `connect_ms`, `headers_ms`, `output_ms`, `ttft_ms`, `total_ms`, `status` (upstream),
   `client_status`, and `failure`. See [timing definitions](dashboard.md).
 - **calls** holds [opt-in private text](privacy.md).
 - **events** records gateway activity such as loads, swaps, and queue exits.
 
-Ollama passthrough records delivery timings without model token counters.
+The gateway reads counters and engine timings from OpenAI JSON and event streams, and
+from native Ollama JSON and newline-delimited streams. Compressed or oversized passthrough
+responses may lack measurements. The gateway stops inspecting pending JSON over 1 MiB
+and continues forwarding the response.
 Recording is best effort. A database write failure does not fail inference.
 
 ```sql

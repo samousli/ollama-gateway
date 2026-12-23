@@ -16,6 +16,7 @@ Speaks the Ollama API on the front, so clients only change their base URL.
   model the router has not loaded is a cold start, shown as "loading model" in the queue.
 - GET /metrics is Prometheus text. GET / is the status page, GET /_status.json its data, GET /_queue the queue state.
 """
+import math, statistics
 import collections, datetime, hmac, http.client, secrets, ipaddress, json, os, select, socket, sqlite3, threading, time, itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
@@ -111,7 +112,9 @@ def parse_rules(spec):
 
 PRIORITY_RULES = parse_rules(os.environ.get("PRIORITY_RULES", ""))
 API_KEY = os.environ.get("API_KEY", "")                   # empty = no auth
-# Read-only pages: timings and model names, never prompt text, and a browser cannot attach a bearer token.
+# Only these read-only monitoring URLs bypass client authentication.
+PERFORMANCE_PATHS = {f"/_performance.json?hours={h}": h for h in (1, 6, 24, 168)}
+PERFORMANCE_PATHS["/_performance.json"] = 24
 OPEN_PATHS = ("/", "/_status", "/_status.json", "/_diagnostics.json", "/_queue", "/metrics", "/_ui")
 # Only inference endpoints take the GPU lane. /v1/models and everything else pass straight through.
 EMBED_PATHS = ("/api/embed", "/api/embeddings", "/v1/embeddings")
@@ -133,7 +136,7 @@ COL_TYPES = {"note": "TEXT", "cache_n": "INTEGER", "prompt_ms": "REAL", "gen_ms"
 
 
 TRACE_TYPES = {"request_id": "TEXT", "repeat_of": "TEXT", "repeat_ms": "INTEGER", "stream": "INTEGER",
-               "attempts": "INTEGER", "connect_ms": "INTEGER", "headers_ms": "INTEGER", "output_ms": "INTEGER",
+               "attempts": "INTEGER", "connect_ms": "INTEGER", "headers_ms": "INTEGER", "output_ms": "INTEGER", "ttft_ms": "INTEGER",
                "total_ms": "INTEGER", "client_status": "INTEGER", "failure": "TEXT"}
 COL_TYPES.update(TRACE_TYPES)
 COLS += tuple(TRACE_TYPES)
@@ -414,9 +417,11 @@ class Ticket:
         self.m.update(headers_ms=self.elapsed(), status=r.status)
         self.stage = "awaiting output"
 
-    def output(self):
+    def output(self, token=False):
         if "output_ms" not in self.m:
             self.m["output_ms"] = self.elapsed()
+            if token and self.path not in EMBED_PATHS:
+                self.m["ttft_ms"] = self.m["output_ms"]
             self.stage = "delivering"
 
     def bad_tool_args(self, bad):
@@ -663,16 +668,75 @@ def upstream_error(status, raw):
     return f"upstream {status}: {msg or raw[:300].decode('utf-8', 'replace')}"
 
 
+def measured(v):
+    return type(v) in (float, int) and 0 < v < 1e18
+
+
 def timing_fields(d):
-    """llama.cpp's own accounting of a completion, as run-row fields. prompt_n tokens were evaluated in
-    prompt_ms; cache_n more were reused from the prompt cache; tokens_in is their sum."""
-    t, u = d.get("timings") or {}, d.get("usage") or {}
-    pn, cn = t.get("prompt_n"), t.get("cache_n")
-    tps = lambda v: round(v, 2) if v else None
-    return {"tokens_in": u.get("prompt_tokens", (pn or 0) + (cn or 0) if pn is not None else None),
-            "tokens_out": u.get("completion_tokens", t.get("predicted_n")), "cache_n": cn,
-            "prompt_ms": t.get("prompt_ms"), "gen_ms": t.get("predicted_ms"),
-            "prompt_tps": tps(t.get("prompt_per_second")), "gen_tps": tps(t.get("predicted_per_second"))}
+    """Keep usage counts separate from the work timed by the engine."""
+    def count(v):
+        return v if type(v) is int and 0 <= v < 2**63 else None
+
+    def rate(reported, n, ms):
+        if measured(reported):
+            return round(reported, 2)
+        if n and measured(ms):
+            speed = n * 1000 / ms
+            if measured(speed):
+                return round(speed, 2)
+        return None
+
+    def mapping(v):
+        return v if isinstance(v, dict) else {}
+
+    t, u = mapping(d.get("timings")), mapping(d.get("usage"))
+    details = mapping(u.get("prompt_tokens_details") or u.get("input_tokens_details"))
+    cn = count(t.get("cache_n", details.get("cached_tokens")))
+    pn = count(t.get("prompt_n"))
+    inp = count(u.get("prompt_tokens", u.get("input_tokens", d.get("prompt_eval_count"))))
+    out = count(u.get("completion_tokens", u.get("output_tokens", d.get("eval_count", t.get("predicted_n")))))
+    if inp is None and pn is not None:
+        inp = count(pn + (cn or 0))
+    if pn is None and inp is not None:
+        pn = count(inp - (cn or 0))
+    pm, gm = t.get("prompt_ms"), t.get("predicted_ms")
+    if measured(d.get("prompt_eval_duration")):
+        pm = d["prompt_eval_duration"] / 1e6
+    if measured(d.get("eval_duration")):
+        gm = d["eval_duration"] / 1e6
+    return {"tokens_in": inp, "tokens_out": out, "cache_n": cn,
+            "prompt_ms": pm if measured(pm) else None, "gen_ms": gm if measured(gm) else None,
+            "prompt_tps": rate(t.get("prompt_per_second"), pn, pm),
+            "gen_tps": rate(t.get("predicted_per_second"), count(t.get("predicted_n", out)), gm)}
+
+
+def collect_timings(meta, packet):
+    # A final usage-only SSE event must not erase the preceding engine timings.
+    if packet.get("type") == "response.completed" and isinstance(packet.get("response"), dict):
+        packet = packet["response"]
+    for key in ("usage", "timings"):
+        if isinstance(packet.get(key), dict) and packet[key]:
+            meta[key] = packet[key]
+
+
+def observe_json(tk, raw, ndjson):
+    """Inspect a copy of a passthrough packet. Never use buffered bytes as a token timestamp."""
+    try:
+        packet = json.loads(raw)
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(packet, dict):
+        return
+    if ndjson:
+        msg = packet.get("message")
+        if packet.get("response") or packet.get("thinking") or (
+                isinstance(msg, dict) and any(msg.get(k) for k in ("content", "thinking", "tool_calls"))):
+            tk.output(token=True)
+        if packet.get("error"):
+            tk.m["failure"] = "stream_error"
+        if not packet.get("done"):
+            return
+    tk.m.update(timing_fields(packet))
 
 
 def ollama_reply(kind, model, text, done, f=None, finish=None, wall=None, thinking=None, tool_calls=None):
@@ -752,70 +816,200 @@ def wait_alive():
 
 
 # ---------- status page ----------
-# One read-only page: backends, the queue, the last 24 hours from the run db, and recent jobs.
+# The dashboard reads live status and windowed performance independently.
 STATUS_HTML = """<!doctype html><html lang="en"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ollama gateway</title>
 <style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--mut:#777;--line:#e3e3e3;--ok:#0a6;--bad:#c33;--warn:#b80}
-@media(prefers-color-scheme:dark){:root{--bg:#111;--fg:#e8e8e8;--mut:#999;--line:#2a2a2a;--ok:#4c9;--bad:#e66;--warn:#db4}}
-body{font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0 auto;max-width:1100px;padding:18px}
-h1{font-size:17px;margin:0 0 2px}h2{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin:22px 0 6px}
-.sub{color:var(--mut);font-size:12px;margin-bottom:14px}
-.wrap{overflow-x:auto}
-table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
-td,th{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
-th{color:var(--mut);font-weight:500;font-size:12px}
-td.n,th.n{text-align:right}
-.cards{display:flex;gap:10px;flex-wrap:wrap}
-.card{flex:1 1 220px;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-.card b{display:block;font-size:13px;margin-bottom:4px}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--mut)}
-.ok{background:var(--ok)}.bad{background:var(--bad)}
-.mut{color:var(--mut)}.err{color:var(--bad)}.warn{color:var(--warn)}.run{color:var(--ok);font-weight:600}
-.note{color:var(--mut);font-size:12px;white-space:normal;max-width:420px}
-button{font:inherit;font-size:12px}
-.actions{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0}
-.actions a{color:inherit;text-underline-offset:3px}
-.actions select{font:inherit;padding:5px}
-#traces{font-size:13px}
-#traces th{position:sticky;top:0;background:var(--bg)}
-#traces caption{text-align:left;padding:6px;color:var(--mut)}
-#traces code{font-size:12px}
-.timeline{max-height:26rem;border:1px solid var(--line);border-radius:8px}
-.timeline:focus-visible{outline:2px solid currentColor}
+:root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--mut:#696969;--line:#e3e3e3;--ok:#00754e;--bad:#c33;--warn:#94600c}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--fg:#e8e8e8;--mut:#999;--line:#2a2a2a;--ok:#4c9;--bad:#f77;--warn:#db4}}
+body{font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0 auto;max-width:1100px;padding:24px;
+ font-variant-numeric:tabular-nums}
+h1,h2,h3{margin:0}
+h1{font-size:17px;line-height:1.25}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin-inline-end:auto}
+h2 small{font-weight:400;text-transform:none}
+h3{font-size:13px}
+header{display:grid;justify-items:start;gap:3px;margin-bottom:22px}
+.head,.actions,.service{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.head{margin:32px 0 10px}
+button,select,.download{font:inherit;font-size:13px;color:inherit;cursor:pointer;background:transparent;
+ border:0;border-radius:0;padding:4px 0;text-underline-offset:3px}
+button:hover,select:hover,button[aria-expanded=true]{text-decoration:underline}
+button[aria-expanded]::before{content:"";display:inline-block;margin-right:5px;border:4px solid transparent;
+ border-left:6px solid var(--mut);border-right:0}
+button[aria-expanded=true]::before{transform:rotate(90deg)}
+:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.mut,.note,small,#sub,#coverage{color:var(--mut);font-size:12px}
+.err,.bad{color:var(--bad)}
+.warn{color:var(--warn)}
+.run,.ok{color:var(--ok)}
+.run,.err{font-weight:600}
+#cards{display:flex;flex-wrap:wrap;gap:16px 28px}
+#cards article{flex:1 1 245px}
+#cards:empty,#rates:empty,#coverage:empty,#count:empty{display:none}
+article{min-width:0;overflow-wrap:anywhere}
+.service{gap:6px;margin-bottom:5px}
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+#cards button{font-size:12px;text-decoration:underline}
+#rates{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:22px 32px}
+#rates h3{color:var(--mut);font-weight:500;margin-bottom:3px}
+#rates strong{font-size:21px}
+#rates .unit{color:var(--mut);font-size:14px;font-weight:400}
+#rates small{display:block;margin-top:2px}
+.bars{display:flex;align-items:end;gap:3px;height:36px;margin-top:12px}
+.bars span{flex:1;background:var(--ok)}
+.bars span.gap{background:var(--line);height:2px}
+#coverage,#performance .wrap{margin-top:12px}
+#performance .wrap+.wrap{margin-top:14px}
+.wrap{overflow:auto;max-height:28rem}
+table{width:100%;border-spacing:0;font-size:13px;white-space:nowrap}
+caption{text-align:left;padding-block:12px 6px;font-weight:600}
+td,th{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line)}
+td:first-child,th:first-child{padding-inline-start:0}
+td:last-child,th:last-child{padding-inline-end:0}
+th{font-size:12px;color:var(--mut);font-weight:500;position:sticky;top:0;background:var(--bg)}
+.n{text-align:right}
+code{font:12px ui-monospace,monospace;color:var(--mut)}
+#traces caption{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;padding:0}
+@media(max-width:850px){
+ #rates{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 20px}
+}
+@media(max-width:650px){
+ body{padding:16px}
+ #cards{gap:18px 24px}
+ .head{margin-top:26px;margin-bottom:10px;gap:8px 14px}
+ #performance h2{flex-basis:100%}
+ #window{margin-inline-start:auto}
+ .actions{width:100%;gap:10px}
+ .actions select{flex:1;min-width:0}
+ .download span{display:none}
+ button,select,.download{padding-block:8px}
+ td,th{padding:6px 6px}
+ caption{padding-block:10px 4px}
+ .bars{gap:3px;height:28px;margin-top:10px}
+ #coverage,#performance .wrap{margin-top:10px}
+}
 </style>
-<h1>ollama gateway</h1>
-<div class=sub id=sub>loading…</div>
-<div class=cards id=cards></div>
-<h2>Queue</h2><div class=wrap><table id=queue></table></div>
-<h2 id=trace-title>Request delivery</h2>
-<div class=actions><label>Show <select id=filter><option value=all>All requests</option><option value=issues>Failures and disconnects</option><option value=retries>Retries and repeats</option></select></label>
-<a href="/_diagnostics.json" download="gateway-diagnostics.json">Download sanitized JSON</a><span id=count class=mut></span></div>
-<div class=sub>Latest 50 jobs. Times are milliseconds from arrival, including queueing and retries. Connect and headers refer to the last attempt.
-First output means content for translated streams, or the first data received for other responses. A repeat is a possible client retry, not proof.
-The download covers all recent jobs, without names, text, wall times or original IDs. Share the file, not a screenshot.</div>
-<div class="wrap timeline" role=region aria-labelledby=trace-title tabindex=0><table id=traces></table></div>
-<h2>Last 24 hours</h2><div class=wrap><table id=day></table></div>
-<h2>Recent jobs</h2><div class=wrap><table id=recent></table></div>
+<header>
+<h1>ollama gateway</h1><span id=sub>Connecting…</span>
+</header>
+<main>
+<div id=cards></div>
+<section id=performance aria-labelledby=perf-title>
+<div class=head><h2 id=perf-title>Performance</h2>
+<button aria-expanded=false aria-controls=breakdown>By model</button>
+<button aria-expanded=false aria-controls=intervals>Trend</button>
+<select id=window aria-label="Performance window"><option value=1>1 hour</option><option value=6>6 hours</option><option value=24 selected>24 hours</option><option value=168>7 days</option></select></div>
+<div id=rates></div>
+<div id=coverage role=status></div>
+<div class=wrap id=breakdown hidden tabindex=0 role=region aria-label="Model, input size and prompt cache">
+<table id=byModel></table><table id=byContext></table><table id=byCache></table></div>
+<div class=wrap id=intervals hidden tabindex=0 role=region aria-label="Performance trend"><table id=trend></table></div>
+</section>
+<section id=queued hidden>
+<div class=head><h2 id=queue-title>Queue</h2></div>
+<div class=wrap tabindex=0 role=region aria-labelledby=queue-title><table id=queue></table></div>
+</section>
+<div class=head><h2 id=trace-title>Request delivery <small>ms</small></h2>
+<div class=actions><span id=count class=mut></span>
+<select id=filter aria-label="Filter requests"><option value=all>All requests</option><option value=issues>Failures and disconnects</option><option value=retries>Retries and repeats</option></select>
+<a class=download href="/_diagnostics.json" download="gateway-diagnostics.json" aria-label="Download sanitized JSON" title="All recent requests, regardless of filter">Download <span>sanitized </span>JSON</a></div></div>
+<div class=wrap role=region aria-labelledby=trace-title tabindex=0><table id=traces></table></div>
+<div class=head><h2 id=jobs-title>Recent jobs</h2></div>
+<div class=wrap id=jobs tabindex=0 role=region aria-labelledby=jobs-title><table id=recent></table></div>
+</main>
 <script>
 const e=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const num=(v,d=1,u="")=>v==null?"<span class=mut>—</span>":(+v).toFixed(d)+u;
-const N=new Set(["calls","failed","wait","run","prompt t/s","gen t/s","cache","cold","waited","ran","in","out","age"]);
+const N=new Set(["Jobs","Median generation","Median prompt","Median TTFT","P95 TTFT","Wait","Connect","Headers",
+ "First output","Total","Attempts","Upstream","Client","Waited","Ran","In","Out","Prompt t/s","Gen t/s","TTFT","Age"]);
+for(const button of document.querySelectorAll("#performance button")){
+ button.addEventListener("click",()=>{
+   const panel=document.getElementById(button.getAttribute("aria-controls"));
+   panel.hidden=!panel.hidden;
+   button.setAttribute("aria-expanded",String(!panel.hidden));
+ });
+}
+const windowSelect=document.getElementById("window");
+const measures=[
+ ["gen_tps","gen_n","Median generation","t/s"],
+ ["prompt_tps","prompt_n","Median prompt","t/s"],
+ ["ttft_ms","ttft_n","Median TTFT","ms"],
+ ["p95_ms","ttft_n","P95 TTFT","ms"]
+];
+function performanceView(d){
+ const when=b=>new Date(b.ts*1000).toLocaleString(undefined,{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});
+ const fmt=(v,unit)=>v==null?"—":num(v,unit=="ms"?0:1," "+unit);
+ const t=d.totals;
+ document.getElementById("rates").innerHTML=measures.map(([key,n,label,unit])=>{
+   const high=Math.max(1,...d.trend.map(b=>b[key]??0));
+   const bars=d.trend.map(b=>{
+     const title=e(when(b)+" · "+fmt(b[key],unit)+" · "+b[n]+" samples");
+     const style=b[key]==null?"class=gap":"style='height:"+Math.max(3,100*b[key]/high)+"%'";
+     return "<span "+style+" title='"+title+"'></span>";
+   }).join("");
+   const latency=unit=="ms";
+   const hint=latency?"Time to first streamed token, including queue time":"Tokens per second, measured by the engine";
+   const value=t[key]==null?"—":num(t[key],latency?0:1)+" <span class=unit>"+unit+"</span>";
+   return "<article><h3 title='"+hint+"'>"+label+"</h3>"+
+     "<strong>"+value+"</strong><small title='Measured out of successful generation jobs'>"+t[n]+"/"+t.jobs+" measured</small>"+
+     "<div class=bars aria-hidden=true>"+bars+"</div></article>";
+ }).join("");
+ document.getElementById("coverage").textContent=!t.jobs?"No successful generation jobs in this window.":
+   d.limited?"Showing the latest "+t.jobs+" jobs.":d.persisted?"":"In memory only · up to 50 jobs";
+ function breakdown(id,caption,heads,rows,labels){
+   table(id,[...heads,"Jobs",...measures.map(m=>m[2])],
+     rows.map(r=>[...labels(r).map(e),r.jobs,...measures.map(([key,n,_,unit])=>
+       fmt(r[key],unit)+" <span class=mut>("+r[n]+")</span>")]));
+   const title=document.getElementById(id).createCaption();
+   title.textContent=caption;
+   title.title="Sample counts in parentheses";
+ }
+ breakdown("byModel","Models",["Model","Backend"],d.models,r=>[r.model,r.backend]);
+ breakdown("byContext","Input size",["Input tokens"],d.context,r=>[r.label]);
+ breakdown("byCache","Prompt cache",["Cache"],d.cache,r=>[r.label]);
+ breakdown("trend","Trend",["Starting at"],d.trend,r=>[when(r)]);
+}
+async function loadPerformance(){
+ const hours=windowSelect.value;
+ try{
+   const r=await fetch("/_performance.json?hours="+hours);
+   if(!r.ok)throw Error();
+   const data=await r.json();
+   if(windowSelect.value===hours)performanceView(data);
+ }catch{
+   if(windowSelect.value===hours){
+     for(const id of ["rates","byModel","byContext","byCache","trend"])document.getElementById(id).replaceChildren();
+     document.getElementById("coverage").textContent="Performance history unavailable.";
+   }
+ }
+}
+windowSelect.addEventListener("change",loadPerformance);
+loadPerformance();setInterval(loadPerformance,30000);
+function missing(j){
+ if(j.result!="ok")return "";
+ if(["/api/embed","/api/embeddings","/v1/embeddings"].includes(j.path))return "Embedding";
+ if(j.attempts===0)return "No generation";
+ const why=[];
+ if(j.ttft_ms==null)why.push(j.stream===0?"Buffered":"No token observed");
+ if(j.prompt_tps==null||j.gen_tps==null)why.push("No engine timing");
+ return why.join(" · ");
+}
 function table(id,head,rows){document.getElementById(id).innerHTML=
- (id=="traces"?"<caption>Delivery milestones in ms · missing values were not observed</caption>":"")+
+ (id=="traces"?"<caption>Delivery milestones in milliseconds from arrival</caption>":"")+
  "<tr>"+head.map(h=>"<th scope=col"+(N.has(h)?" class=n":"")+">"+h+"</th>").join("")+"</tr>"+
  (rows.length?rows.map(r=>"<tr>"+r.map((c,i)=>"<td"+(N.has(head[i])?" class=n":"")+">"+c+"</td>").join("")+"</tr>").join("")
   :"<tr><td class=mut colspan="+head.length+">nothing yet</td></tr>")}
 const state=s=>s=="running"?"<span class=run>running</span>":s=="loading"?"<span class=warn>loading model</span>":e(s);
 function result(j){
  const ok=j.result=="ok", r=ok?"ok":"<span class=err>"+e(j.result)+"</span>";
- return r+(j.failure?"<div class=note>"+e(j.failure.replaceAll("_"," "))+"</div>":"")}
+ return r+(j.failure&&j.failure!="client_disconnect"?"<div class=note>"+e(j.failure.replaceAll("_"," "))+"</div>":"")}
 let recent=[];
 const traceId=id=>id?"<code title='"+e(id)+"'>"+e(id.slice(0,10))+"</code>":"—";
 function traceTable(){
  const mode=document.getElementById("filter").value;
  const rows=recent.filter(j=>mode=="all"||(mode=="issues"?j.result!="ok":j.retries||j.repeat_of));
- document.getElementById("count").textContent=rows.length+" of "+recent.length;
+ document.getElementById("count").textContent=mode=="all"?"":rows.length+"/"+recent.length;
  table("traces",["At","Request","Result","Upstream","Client","Wait","Connect","Headers","First output","Total","Attempts","Possible repeat of"],
   rows.map(j=>[new Date(j.ts*1000).toLocaleTimeString(),traceId(j.request_id),result(j),
    e(j.status??"—"),e(j.client_status??"—"),num(j.wait_s==null?null:j.wait_s*1000,0),num(j.connect_ms,0),
@@ -825,28 +1019,26 @@ function traceTable(){
 document.getElementById("filter").addEventListener("change",traceTable);
 function load(){
  fetch("/_status.json").then(r=>r.json()).then(d=>{
-  const t=d.day&&d.day.totals, s=d.since_start;
-  document.getElementById("sub").textContent="up "+d.uptime+" · "+(t
-   ?"last 24 h: "+t.calls+" calls · "+t.failed+" failed · "+t.cold+" cold loads"+(t.cache!=null?" · "+Math.round(t.cache*100)+"% prompt cached":"")
-   :"since start: "+s.done+" done · "+s.failed+" failed (set RUN_DB for history)");
-  document.getElementById("cards").innerHTML=d.backends.map(b=>
-   "<div class=card><b><span class='dot "+(b.ok?"ok":"bad")+"'></span>"+e(b.name)+"</b>"+
-   (b.models.length?b.models.map(m=>"<div>"+e(m.name)+" <span class=mut>"+e(m.state)+"</span>"+
-     (!d.auth&&b.unload?" <button data-m='"+e(m.name)+"'>unload</button>":"")+"</div>").join(""):"<div class=mut>no model loaded</div>")+
-   "<div class=mut style='margin-top:6px'>"+e(b.detail)+"</div></div>").join("");
   const q=d.queue;
-  table("queue",["state","request","stage","model","priority","age"],
+  const idle=!q.running&&!q.waiting.length;
+  document.getElementById("sub").textContent=(idle?"Queue idle · ":"")+"Up "+d.uptime;
+  document.getElementById("cards").innerHTML=d.backends.map(b=>
+   "<article><div class=service><span aria-hidden=true class='dot "+(b.ok?"ok":"bad")+"'></span>"+
+   "<h3>"+e(b.name)+"</h3><small>"+e(b.detail)+"</small></div>"+
+   (b.models.length?b.models.map(m=>"<div>"+e(m.name)+" <span class=mut>"+e(m.state)+"</span>"+
+     (!d.auth&&b.unload?" <button data-m='"+e(m.name)+"'>Unload</button>":"")+"</div>").join(""):
+     b.ok?"<span class=mut>No model loaded</span>":"<span class=err>Unavailable</span>")+"</article>").join("");
+  document.getElementById("queued").hidden=idle;
+  table("queue",["State","Request","Stage","Model","Priority","Age"],
    (q.running?[[state(q.running.state),traceId(q.running.request_id),e(q.running.stage),e(q.running.model),e(q.running.prio),q.running.age+"s"]]:[])
     .concat(q.waiting.map((w,i)=>["waiting #"+(i+1),traceId(w.request_id),e(w.stage),e(w.model),e(w.prio),w.age+"s"])));
   recent=d.recent;
   traceTable();
-  table("day",["model","backend","calls","failed","wait","run","prompt t/s","gen t/s","cache","cold"],
-   d.day?d.day.models.map(r=>[e(r.model),e(r.backend),r.calls,r.failed||"<span class=mut>0</span>",num(r.avg_wait,1,"s"),num(r.avg_run,1,"s"),
-     num(r.prompt_tps),num(r.gen_tps),r.cache==null?"<span class=mut>—</span>":Math.round(r.cache*100)+"%",r.cold]):[]);
-  table("recent",["at","model","prio","waited","ran","in","out","prompt t/s","gen t/s","result"],
+  table("recent",["At","Model","Priority","Waited","Ran","In","Out","Prompt t/s","Gen t/s","TTFT","Total","Result","Missing data"],
    d.recent.map(j=>[new Date(j.ts*1000).toLocaleTimeString(),e(j.model),e(j.prio),num(j.wait_s,1,"s"),num(j.run_s,1,"s"),
      j.tokens_in==null?"<span class=mut>—</span>":j.tokens_in+(j.cache_n?" <span class=mut>("+j.cache_n+" cached)</span>":""),
-     j.tokens_out==null?"<span class=mut>—</span>":j.tokens_out,num(j.prompt_tps),num(j.gen_tps),result(j)]));
+     j.tokens_out==null?"<span class=mut>—</span>":j.tokens_out,num(j.prompt_tps),num(j.gen_tps),
+     num(j.ttft_ms,0," ms"),num(j.total_ms,0," ms"),result(j),"<span class=mut>"+missing(j)+"</span>"]));
  }).catch(err=>{document.getElementById("sub").textContent="status unavailable: "+err});
 }
 document.addEventListener("click",ev=>{const m=ev.target.getAttribute&&ev.target.getAttribute("data-m");
@@ -896,23 +1088,28 @@ def backend_cards():
 
 
 def day_summary(hours=24):
-    """Per model over the window, from the run db. Rates are token-weighted: total tokens over total time,
-    using only rows that carry llama.cpp's timings; the cache share is reused prompt tokens over all prompt tokens."""
+    """Divide measured tokens by matching engine time. All jobs count toward calls and failures."""
     db = run_db()
     if db is None:
         return None
     try:
         with DB_LOCK:
             rows = db.execute("""
+                with jobs as (
+                    select *,
+                       result = 'ok' and prompt_ms > 0 and tokens_in > coalesce(cache_n, 0) as timed_prompt,
+                       result = 'ok' and gen_ms > 0 and tokens_out > 0 as timed_gen
+                    from runs where ts > ?
+                )
                 select model, backend, count(*), sum(result != 'ok'), avg(wait_s),
                        avg(case when result = 'ok' then run_s end),
-                       sum(case when prompt_ms > 0 then tokens_in - coalesce(cache_n, 0) end) * 1000.0
-                           / nullif(sum(case when prompt_ms > 0 then prompt_ms end), 0),
-                       sum(case when gen_ms > 0 then tokens_out end) * 1000.0
-                           / nullif(sum(case when gen_ms > 0 then gen_ms end), 0),
+                       sum(case when timed_prompt then tokens_in - coalesce(cache_n, 0) end) * 1000.0
+                           / sum(case when timed_prompt then prompt_ms end),
+                       sum(case when timed_gen then tokens_out end) * 1000.0
+                           / sum(case when timed_gen then gen_ms end),
                        sum(cache_n), sum(case when cache_n is not null then tokens_in end),
                        sum(coalesce(cold, 0))
-                from runs where ts > ? group by 1, 2 order by 3 desc""", (time.time() - hours * 3600,)).fetchall()
+                from jobs group by 1, 2 order by 3 desc""", (time.time() - hours * 3600,)).fetchall()
     except Exception:
         return None
     models = [{"model": m, "backend": b, "calls": n, "failed": f, "avg_wait": w, "avg_run": r,
@@ -958,11 +1155,87 @@ def diagnostics():
                 "result": row["result"] if row.get("result") in ("ok", "failed", "empty", "client gone") else "unknown",
                 "failure": row.get("failure") if row.get("failure") in FAILURES else None}
         for key in ("wait_s", "run_s", "status", "retries", "attempts", "connect_ms", "headers_ms",
-                    "output_ms", "total_ms", "client_status", "repeat_ms", "stream"):
+                    "output_ms", "total_ms", "client_status", "repeat_ms", "stream",
+                    "prompt_tps", "gen_tps", "ttft_ms"):
             value = row.get(key)
-            item[key] = value if isinstance(value, (int, float)) else None
+            item[key] = value if type(value) in (int, float) and math.isfinite(value) else None
         out.append(item)
     return {"version": 1, "requests": out}
+
+
+# NOTE: Bound the per-window sort on small hosts. Use persisted rollups for larger histories.
+PERFORMANCE_LIMIT = 50000
+_performance_cache = {}
+_performance_locks = {hours: threading.Lock() for hours in PERFORMANCE_PATHS.values()}
+
+
+def summarize_performance(samples):
+    """Rates are medians of jobs, not totals divided by unrelated wall times."""
+    gen = [g for g, _, _ in samples if measured(g)]
+    prompt = [p for _, p, _ in samples if measured(p)]
+    ttft = sorted(t for _, _, t in samples if type(t) in (float, int) and 0 <= t < 1e18)
+    return {"jobs": len(samples), "gen_n": len(gen), "prompt_n": len(prompt), "ttft_n": len(ttft),
+            "gen_tps": statistics.median(gen) if gen else None,
+            "prompt_tps": statistics.median(prompt) if prompt else None,
+            "ttft_ms": statistics.median(ttft) if ttft else None,
+            "p95_ms": ttft[math.ceil(.95 * len(ttft)) - 1] if ttft else None}
+
+
+def performance(hours):
+    with _performance_locks[hours]:
+        stamp, cached = _performance_cache.get(hours, (0, None))
+        if cached and time.monotonic() - stamp < 30:
+            return cached
+        end = time.time()
+        start = end - hours * 3600
+        step = hours * 300  # 12 equal buckets in every window
+        fields = "ts,model,backend,tokens_in,cache_n,gen_tps,prompt_tps,ttft_ms"
+        db = run_db()
+        sql = ("SELECT " + fields + " FROM runs WHERE ts >= ? AND ts < ? AND result = 'ok'"
+               " AND attempts IS NOT 0 AND path NOT IN (?, ?, ?) ORDER BY ts DESC LIMIT ?")
+        params = (start, end, *EMBED_PATHS, PERFORMANCE_LIMIT + 1)
+        if db is not None and RUN_DB == ":memory:":
+            with DB_LOCK:
+                rows = db.execute(sql, params).fetchall()
+        elif db is not None:
+            # A separate WAL reader keeps seven-day scans off the request writer's lock.
+            reader = sqlite3.connect(RUN_DB, timeout=1)
+            try:
+                rows = reader.execute(sql, params).fetchall()
+            finally:
+                reader.close()
+        else:
+            keys = fields.split(",")
+            with cv:
+                rows = [tuple(row.get(k) for k in keys) for row in history
+                        if start <= row["ts"] < end and row["result"] == "ok"
+                        and row["path"] not in EMBED_PATHS and row.get("attempts") != 0]
+        limited = len(rows) > PERFORMANCE_LIMIT
+        if limited:
+            del rows[PERFORMANCE_LIMIT:]
+        groups = collections.defaultdict(list)
+        all_jobs = []
+        trend = [[] for _ in range(12)]
+        context = {k: [] for k in ("<2k", "2–8k", "8–32k", "32k+", "Unknown")}
+        cache = {k: [] for k in ("Cache hit", "No hit", "Unknown")}
+        for ts, model, backend, n, hits, gen, prompt, ttft in rows:
+            sample = gen, prompt, ttft
+            all_jobs.append(sample)
+            groups[model, backend].append(sample)
+            trend[min(11, int((ts - start) / step))].append(sample)
+            bucket = ("Unknown" if n is None else "<2k" if n < 2048 else "2–8k" if n < 8192
+                      else "8–32k" if n < 32768 else "32k+")
+            context[bucket].append(sample)
+            cache["Unknown" if hits is None else "Cache hit" if hits else "No hit"].append(sample)
+        report = {"hours": hours, "persisted": db is not None, "limited": limited,
+                  "totals": summarize_performance(all_jobs),
+                  "models": [dict(model=m, backend=b, **summarize_performance(vals))
+                             for (m, b), vals in sorted(groups.items(), key=lambda p: -len(p[1]))],
+                  "trend": [dict(ts=start+i*step, **summarize_performance(vals)) for i, vals in enumerate(trend)]}
+        for key, buckets in (("context", context), ("cache", cache)):
+            report[key] = [dict(label=label, **summarize_performance(vals)) for label, vals in buckets.items() if vals]
+        _performance_cache[hours] = time.monotonic(), report
+        return report
 
 
 def status_json():
@@ -1047,6 +1320,7 @@ class H(BaseHTTPRequestHandler):
         tk = self.ticket
         sse = tk and r.status == 200 and r.getheader("Content-Type", "").startswith("text/event-stream")
         if sse:
+            meta = {}
             complete = False
             for line in r:
                 if line.startswith(b"data:"):
@@ -1061,6 +1335,10 @@ class H(BaseHTTPRequestHandler):
                         except ValueError:
                             obj = {}
                             tk.m["failure"] = "stream_error"
+                        if not isinstance(obj, dict):
+                            obj = {}
+                            tk.m["failure"] = "stream_error"
+                        collect_timings(meta, obj)
                         if obj.get("error") or obj.get("type") in ("error", "response.failed"):
                             tk.m["failure"] = "stream_error"
                         if obj.get("type") == "response.completed":
@@ -1070,22 +1348,39 @@ class H(BaseHTTPRequestHandler):
                                 complete = True
                             delta = ch.get("delta") or {}
                             if ch.get("text") or any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls")):
-                                tk.output()
+                                tk.output(token=True)
                         if obj.get("delta"):
-                            tk.output()
+                            tk.output(token=True)
                 self._chunk(line)
+            tk.m.update(timing_fields(meta))
             if not complete or "output_ms" not in tk.m:
                 tk.m.setdefault("failure", "incomplete_stream")
             if tk.m.get("failure"):
                 self._chunk(b'\n\ndata: {"error":{"message":"gateway: upstream stream interrupted","type":"upstream_error"}}\n\n')
         else:
+            inspect = (tk and r.status == 200 and tk.path not in EMBED_PATHS
+                       and r.getheader("Content-Encoding", "identity").lower() == "identity")
+            ndjson = inspect and "ndjson" in r.getheader("Content-Type", "").lower()
+            buf = bytearray()
             while True:
                 data = r.read1(65536)
                 if not data:
                     break
-                if tk and r.status < 400:
+                if tk and r.status < 400 and not ndjson:
                     tk.output()
+                # NOTE: Inspect at most 1 MiB per pending JSON frame. Continue forwarding larger replies.
+                if inspect and len(buf) + len(data) > 1024 * 1024:
+                    inspect = False
+                    buf.clear()
+                if inspect:
+                    buf.extend(data)
+                    if ndjson and b"\n" in data:
+                        *lines, buf = buf.split(b"\n")
+                        for line in lines:
+                            observe_json(tk, line, True)
                 self._chunk(data)
+            if inspect and buf:
+                observe_json(tk, buf, ndjson)
         if r.length and not (sse and tk.m.get("failure")):
             raise http.client.IncompleteRead(b"")
         self._write(b"0\r\n\r\n")
@@ -1114,13 +1409,13 @@ class H(BaseHTTPRequestHandler):
                 raise IncompleteStream("stream_error") from exc
             if not isinstance(d, dict) or d.get("error"):
                 raise IncompleteStream("stream_error")
-            if d.get("timings") or d.get("usage"): last = d
+            collect_timings(last, d)
             ch = (d.get("choices") or [{}])[0]
             finish = ch.get("finish_reason") or finish
             delta = ch.get("delta") or {}
             piece, think = delta.get("content") or "", delta.get("reasoning_content") or ""
             if piece or think or delta.get("tool_calls"):
-                self.ticket.output()
+                self.ticket.output(token=True)
             if piece or think:
                 self._chunk((json.dumps(ollama_reply(kind, model, piece, False, thinking=think)) + "\n").encode())
             for tc in delta.get("tool_calls") or []:
@@ -1238,7 +1533,7 @@ class H(BaseHTTPRequestHandler):
                                                    "size_vram": 0, "expires_at": ""})
         return d
     def _authorized(self):
-        if not API_KEY or (self.command == "GET" and self.path in OPEN_PATHS):
+        if not API_KEY or (self.command == "GET" and (self.path in OPEN_PATHS or self.path in PERFORMANCE_PATHS)):
             return True
         scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
         bearer = token if scheme.lower() == "bearer" else ""
@@ -1272,6 +1567,14 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b))); self.end_headers(); return self.wfile.write(b)
         if self.path == "/_status.json":
             return self._send_json(200, status_json())
+        if self.command == "GET" and self.path in PERFORMANCE_PATHS:
+            try:
+                report = performance(PERFORMANCE_PATHS[self.path])
+            except sqlite3.Error:
+                return self._send_json(503, {"error": "performance history unavailable"})
+            return self._send_json(200, report)
+        if self.path.startswith("/_performance.json"):
+            return self._send_json(400, {"error": "use GET with hours=1, 6, 24 or 168"})
         if self.path == "/_diagnostics.json":
             return self._send_json(200, diagnostics())
         if self.path == "/metrics":
