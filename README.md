@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="A border collie herding three llamas, each marked on the rump with its engine's logo: llama.cpp, Ollama and Strata" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
+    <img src="docs/banner.svg" alt="A border collie herding three llamas, each marked on the rump with its engine's logo: llama.cpp, Ollama and Strata" width="100%">
+  </picture>
 </p>
 
 # ollama-gateway
