@@ -62,7 +62,10 @@ def load_backends():
         key = c.get("key") or (os.environ[c["key_env"]] if c.get("key_env") else None)
         if c.get("key_file"):
             key = open(c["key_file"]).read()
-        out[name] = Backend(c["url"], (key or "").strip() or None, c.get("router", True), c.get("think"))
+        key = (key or "").strip()
+        if "\n" in key or "\r" in key or any(ord(ch) > 255 for ch in key):   # http.client would refuse it later, with the key in its error
+            raise SystemExit(f"LLAMA_BACKENDS: the key of {name!r} must be one line of Latin-1 text")
+        out[name] = Backend(c["url"], key or None, c.get("router", True), c.get("think"))
     return out
 
 
@@ -779,6 +782,15 @@ def router_models():
     return out
 
 
+def listed_models(d):
+    """The models of a /v1/models reply. llama.cpp's router sends each status as an object; a plain string gets that shape too."""
+    models = (d or {}).get("data") or []
+    for m in models:
+        if isinstance(m.get("status"), str):
+            m["status"] = {"value": m["status"]}
+    return models
+
+
 def backend_models(b):
     """One backend's /v1/models list. A single-model server has no status, so a model it lists is loaded."""
     c, r = b.request("GET", "/v1/models", None, {}, 10)
@@ -788,16 +800,20 @@ def backend_models(b):
         d = json.loads(r.read() or b"{}")
     finally:
         c.close()
-    models = d.get("data") or []
+    models = listed_models(d)
     if not b.router:
         for m in models:
             m.setdefault("status", {"value": "loaded"})
     return models
 
 
-def llama_status(llama_id):
-    """The router's view of one model ('loaded', 'loading', 'unloaded', ...), or None if it does not say."""
-    m = next((m for m in router_models() if m.get("id") == llama_id), None)
+def llama_status(llama_id, backend):
+    """The backend's view of one model ('loaded', 'loading', 'unloaded', ...), or None if it does not say.
+    Runs while a job holds the GPU lane, so it asks only the backend that serves the job."""
+    try:
+        m = next((m for m in backend_models(backend) if m.get("id") == llama_id), None)
+    except Exception:
+        return None
     return ((m or {}).get("status") or {}).get("value")
 
 
@@ -1091,7 +1107,7 @@ def backend_cards():
             continue
         d = _get_json(urlparse(f"http://{b.hostname}:{b.port}/v1/models"), backend=b)
         models = []
-        for m in (d or {}).get("data", []):
+        for m in listed_models(d):
             state = (m.get("status") or {}).get("value", "")
             models.append({"name": m.get("id"), "state": state, "active": state in ("", "loaded")})
         cards.append({"name": "llama.cpp" if name == "llama" else name, "ok": d is not None, "models": models,
@@ -1707,7 +1723,7 @@ class H(BaseHTTPRequestHandler):
             t_run = time.time()
             tk.stage = "checking model"
             if tk.llama and tk.backend.router and not (kind and is_load_call(kind, req)):
-                st = llama_status(tk.llama)
+                st = llama_status(tk.llama, tk.backend)
                 tk.m["cold"] = int(st is not None and st != "loaded")
                 if tk.m["cold"]: tk.state = "loading"
             if tk.llama and kind:
@@ -1899,7 +1915,7 @@ class H(BaseHTTPRequestHandler):
                     return None
                 if tk.state == "loading" and tk.llama and time.time() - probed > 2:
                     probed = time.time()
-                    if llama_status(tk.llama) == "loaded":
+                    if llama_status(tk.llama, tk.backend) == "loaded":
                         tk.state = "running"
             r = holder.get("r")
             if r is not None and r.status < 500:

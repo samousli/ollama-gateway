@@ -507,6 +507,72 @@ class StrataRouteCase(unittest.TestCase):
         self.assertTrue(all(c["ok"] for c in self.get("/_status.json")["backends"]))
 
 
+class HangingBackend(BaseHTTPRequestHandler):
+    """Accepts every request and does not answer for a while."""
+    def log_message(self, *a): pass
+    def do_GET(self): time.sleep(20)
+
+
+class StringStatusLlama(FakeLlama):
+    """Lists its models with a plain string where llama.cpp's router sends an object."""
+    def do_GET(self):
+        if self.path != "/v1/models":
+            return super().do_GET()
+        b = json.dumps({"data": [{"id": "qwen36-35b", "status": "loaded"}]}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+
+class BackendFaultCase(unittest.TestCase):
+    """One bad backend must not hurt jobs for another, and a bad key must not show anywhere."""
+    def serve(self, handler):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler); srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def gateway(self, llama, extra):
+        port = free_port()
+        env = {**os.environ, "LLAMA_UPSTREAM": llama, "LLAMA_BACKENDS": json.dumps({"extra": extra}),
+               "LLAMA_ROUTES": "qwen3.6:35b=qwen36-35b,other=other@extra", "PORT": str(port), "RECOVER_WAIT": "1"}
+        gw = subprocess.Popen([sys.executable, os.path.join(ROOT, "gateway", "gateway.py")], env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        def stop():
+            gw.kill(); gw.wait(); gw.stdout.close()
+        self.addCleanup(stop)
+        for _ in range(50):
+            if gw.poll() is not None: break
+            try: urllib.request.urlopen(f"http://127.0.0.1:{port}/_queue", timeout=1).close(); break
+            except Exception: time.sleep(0.1)
+        return gw, f"http://127.0.0.1:{port}"
+
+    def chat(self, base):
+        req = urllib.request.Request(base + "/api/chat", headers={"Content-Type": "application/json"}, data=json.dumps(
+            {"model": "qwen3.6:35b", "stream": False, "messages": [{"role": "user", "content": "hi"}]}).encode())
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+
+    def test_a_hung_backend_does_not_delay_a_job_for_another(self):
+        _, base = self.gateway(self.serve(FakeLlama), {"url": self.serve(HangingBackend)})
+        t0 = time.time()
+        self.assertTrue(self.chat(base)["done"])
+        self.assertLess(time.time() - t0, 5)
+
+    def test_a_model_listed_with_a_string_status_is_served(self):
+        _, base = self.gateway(self.serve(StringStatusLlama), {"url": "http://127.0.0.1:1"})
+        for _ in range(2):
+            self.assertTrue(self.chat(base)["done"])
+        with urllib.request.urlopen(base + "/_status.json", timeout=20) as r:
+            self.assertEqual([m["state"] for b in json.load(r)["backends"] for m in b.get("models", [])], ["loaded"])
+
+    def test_a_key_that_is_not_one_line_stops_the_start_without_printing_it(self):
+        gw, _ = self.gateway(self.serve(FakeLlama), {"url": "http://127.0.0.1:1", "key": "first-part\nsecond-part"})
+        self.assertNotIn(gw.poll(), (None, 0))
+        out = gw.stdout.read()
+        self.assertIn("extra", out)
+        self.assertNotIn("first-part", out); self.assertNotIn("second-part", out)
+
+
 class LlamaRouteCase(unittest.TestCase):
     """Clients speak Ollama; the routed models are served by a llama.cpp OpenAI server."""
     ROUTES = "qwen3.6:35b=qwen36-35b,qwen3.5:4b=qwen35-4b"
