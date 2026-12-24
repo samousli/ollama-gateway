@@ -784,18 +784,25 @@ def router_models():
 
 def get_json(c, path, seconds):
     """GET path on a fresh connection and parse the reply. A socket timeout covers one read only, so a timer
-    also closes the socket when the whole exchange takes longer than seconds."""
-    timer = None
+    also closes the socket when the whole exchange takes longer than seconds. A reply cut off that way is an
+    error, because it can look like a complete empty one."""
+    timer, late = None, threading.Event()
+    def cut(sock):
+        late.set()
+        sock.shutdown(socket.SHUT_RDWR)
     try:
         c.connect()
-        timer = threading.Timer(seconds, c.sock.shutdown, (socket.SHUT_RDWR,))
+        timer = threading.Timer(seconds, cut, (c.sock,))
         timer.daemon = True
         timer.start()
         c.request("GET", path)
         r = c.getresponse()
         if r.status != 200:
             raise ValueError(f"{path} answered HTTP {r.status}")
-        return json.loads(r.read() or b"{}")
+        raw = r.read()
+        if late.is_set():
+            raise TimeoutError(f"{path} took longer than {seconds} s")
+        return json.loads(raw or b"{}")
     finally:
         if timer:
             timer.cancel()
@@ -807,7 +814,10 @@ def ollama_models(d):
     data = d.get("models") if isinstance(d, dict) else None
     models = [m for m in data if isinstance(m, dict) and isinstance(m.get("name"), str)] if isinstance(data, list) else []
     for m in models:
-        if not isinstance(m.get("size_vram", 0), (int, float)):
+        if not isinstance(m.get("model", ""), str):
+            m["model"] = m["name"]
+        vram = m.get("size_vram", 0)
+        if not (isinstance(vram, (int, float)) and 0 <= vram < 1 << 60):    # also false for NaN
             m["size_vram"] = 0
         if not isinstance(m.get("details", {}), dict):
             m["details"] = {}
@@ -1580,11 +1590,17 @@ class H(BaseHTTPRequestHandler):
     def _llama_models(self):
         return router_models()
 
+    def _ollama_list(self, path):
+        """(models, error) of the Ollama upstream. The caller reports the error only when it has no other model to list."""
+        try:
+            return (ollama_models(get_json(ollama_conn(30), path, 30)) if UP.hostname else []), None
+        except Exception as e:
+            return [], e
+
     def _merged_tags(self):
         """Ollama tags (when there is an upstream) plus the llama.cpp models, under the names clients ask for."""
-        d = {"models": []}
-        if UP.hostname:
-            d["models"] = ollama_models(get_json(ollama_conn(30), "/api/tags", 30))
+        found, err = self._ollama_list("/api/tags")
+        d = {"models": found}
         names = {m.get("model") or m.get("name") for m in d.get("models") or []}
         for m in self._llama_models():
             name = next((k for k, v in ROUTES.items() if v == m.get("id")), m.get("id"))
@@ -1592,18 +1608,21 @@ class H(BaseHTTPRequestHandler):
                 d.setdefault("models", []).append({"name": name, "model": name, "size": 0, "digest": "",
                     "details": {"format": "gguf", "family": "", "families": [],
                                 "parameter_size": "", "quantization_level": ""}, "modified_at": ""})
+        if err and not d["models"]:
+            raise err
         return d
 
     def _merged_ps(self):
-        d = {"models": []}
-        if UP.hostname:
-            d["models"] = ollama_models(get_json(ollama_conn(30), "/api/ps", 30))
+        found, err = self._ollama_list("/api/ps")
+        d = {"models": found}
         loaded = {m.get("name") for m in d.get("models") or []}
         for m in self._llama_models():
             name = next((k for k, v in ROUTES.items() if v == m.get("id")), m.get("id"))
             if (m.get("status") or {}).get("value") == "loaded" and name not in loaded:
                 d.setdefault("models", []).append({"name": name, "model": name, "size": 0,
                                                    "size_vram": 0, "expires_at": ""})
+        if err and not d["models"]:
+            raise err
         return d
     def _authorized(self):
         if not API_KEY or (self.command == "GET" and (self.path in OPEN_PATHS or self.path in PERFORMANCE_PATHS)):

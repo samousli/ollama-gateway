@@ -609,12 +609,30 @@ class BackendFaultCase(unittest.TestCase):
 
     def test_a_malformed_ollama_reply_breaks_no_list_and_no_status_page(self):
         for bad in ([1], "x", {"models": None}, {"models": 5}, {"models": ["a", {"name": ["m"]}]},
-                    {"models": [{"name": "m", "size_vram": "big", "details": 3}]}):
+                    {"models": [{"name": "m", "size_vram": "big", "details": 3}]},
+                    {"models": [{"name": "m", "model": ["m"], "size_vram": 10 ** 400}]}, {"models": [{"name": "m", "size_vram": float("nan")}]}):
             with self.subTest(bad):
                 _, base = self.gateway(self.serve(FakeLlama), {"url": "http://127.0.0.1:1"},
                                        UPSTREAM=self.fake({"/api/ps": bad, "/api/tags": bad}))
                 for path in ("/_status.json", "/api/tags", "/api/ps"):
-                    self.get(base, path)
+                    self.assertNotIn("NaN", json.dumps(self.get(base, path)))
+
+    def test_an_ollama_that_fails_does_not_hide_the_other_models(self):
+        class Failing(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self): self.send_error(500)
+        for upstream in (self.serve(Failing), "http://127.0.0.1:1"):
+            with self.subTest(upstream):
+                _, base = self.gateway(self.serve(FakeLlama), {"url": "http://127.0.0.1:1"}, UPSTREAM=upstream)
+                for path in ("/api/tags", "/api/ps"):
+                    self.assertIn("qwen3.6:35b", [m["name"] for m in self.get(base, path)["models"]])
+
+    def test_a_backend_cut_off_at_the_time_limit_is_unreachable_not_empty(self):
+        class NoBody(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self): self.send_response(200); self.end_headers(); time.sleep(20)
+        _, base = self.gateway(self.serve(FakeLlama), {"url": self.serve(NoBody)})
+        self.assertEqual([b["ok"] for b in self.get(base, "/_status.json")["backends"] if b["name"] == "extra"], [False])
 
     def test_a_model_list_sent_a_byte_at_a_time_holds_nothing_for_long(self):
         _, base = self.gateway(self.serve(FakeLlama), {"url": self.fake({}, trickle="/v1/models")})
