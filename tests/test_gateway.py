@@ -531,10 +531,10 @@ class BackendFaultCase(unittest.TestCase):
         self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{srv.server_address[1]}"
 
-    def gateway(self, llama, extra):
+    def gateway(self, llama, extra, **more):
         port = free_port()
         env = {**os.environ, "LLAMA_UPSTREAM": llama, "LLAMA_BACKENDS": json.dumps({"extra": extra}),
-               "LLAMA_ROUTES": "qwen3.6:35b=qwen36-35b,other=other@extra", "PORT": str(port), "RECOVER_WAIT": "1"}
+               "LLAMA_ROUTES": "qwen3.6:35b=qwen36-35b,other=other@extra", "PORT": str(port), "RECOVER_WAIT": "1", **more}
         gw = subprocess.Popen([sys.executable, os.path.join(ROOT, "gateway", "gateway.py")], env=env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         def stop():
@@ -576,6 +576,78 @@ class BackendFaultCase(unittest.TestCase):
             self.assertTrue(self.chat(base)["done"])
         with urllib.request.urlopen(base + "/_status.json", timeout=20) as r:
             self.assertEqual([m["name"] for b in json.load(r)["backends"] for m in b.get("models", [])], ["qwen36-35b", "b"])
+
+    def fake(self, replies, trickle=None):
+        """A FakeLlama that answers some GET paths with a fixed value, or one byte at a time."""
+        class Odd(FakeLlama):
+            def do_GET(self):
+                if self.path == trickle:
+                    self.send_response(200); self.send_header("Content-Length", "1000"); self.end_headers()
+                    try:
+                        for _ in range(60): self.wfile.write(b" "); self.wfile.flush(); time.sleep(0.5)
+                    except OSError: pass
+                    return
+                if self.path not in replies: return super().do_GET()
+                body = json.dumps(replies[self.path]).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        return self.serve(Odd)
+
+    def get(self, base, path):
+        with urllib.request.urlopen(base + path, timeout=25) as r:
+            return json.load(r)
+
+    def test_a_model_whose_id_is_not_text_is_left_out_of_every_list(self):
+        extra = self.fake({"/v1/models": {"data": [{"id": ["a"]}, {"id": {}}, {"id": 5}, {}, {"id": "good"}]}})
+        _, base = self.gateway(self.serve(FakeLlama), {"url": extra, "router": False})
+        self.assertIn("good", [m["id"] for m in self.get(base, "/v1/models")["data"]])
+        for path in ("/v1/models", "/api/tags", "/api/ps", "/_status.json"):
+            with self.subTest(path):
+                d = self.get(base, path)
+                models = d.get("data") or d.get("models") or [m for b in d["backends"] for m in b["models"]]
+                names = [m.get("id") or m.get("name") for m in models]
+                self.assertTrue(all(isinstance(n, str) for n in names), names)
+
+    def test_a_malformed_ollama_reply_breaks_no_list_and_no_status_page(self):
+        for bad in ([1], "x", {"models": None}, {"models": 5}, {"models": ["a", {"name": ["m"]}]},
+                    {"models": [{"name": "m", "size_vram": "big", "details": 3}]},
+                    {"models": [{"name": "m", "model": ["m"], "size_vram": 10 ** 400}]}, {"models": [{"name": "m", "size_vram": float("nan")}]}):
+            with self.subTest(bad):
+                _, base = self.gateway(self.serve(FakeLlama), {"url": "http://127.0.0.1:1"},
+                                       UPSTREAM=self.fake({"/api/ps": bad, "/api/tags": bad}))
+                for path in ("/_status.json", "/api/tags", "/api/ps"):
+                    self.assertNotIn("NaN", json.dumps(self.get(base, path)))
+
+    def test_an_ollama_that_fails_does_not_hide_the_other_models(self):
+        class Failing(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self): self.send_error(500)
+        for upstream in (self.serve(Failing), "http://127.0.0.1:1"):
+            with self.subTest(upstream):
+                _, base = self.gateway(self.serve(FakeLlama), {"url": "http://127.0.0.1:1"}, UPSTREAM=upstream)
+                for path in ("/api/tags", "/api/ps"):
+                    self.assertIn("qwen3.6:35b", [m["name"] for m in self.get(base, path)["models"]])
+
+    def test_a_backend_cut_off_at_the_time_limit_is_unreachable_not_empty(self):
+        class NoBody(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self): self.send_response(200); self.end_headers(); time.sleep(20)
+        _, base = self.gateway(self.serve(FakeLlama), {"url": self.serve(NoBody)})
+        self.assertEqual([b["ok"] for b in self.get(base, "/_status.json")["backends"] if b["name"] == "extra"], [False])
+
+    def test_a_model_list_sent_a_byte_at_a_time_holds_nothing_for_long(self):
+        _, base = self.gateway(self.serve(FakeLlama), {"url": self.fake({}, trickle="/v1/models")})
+        t0 = time.time()
+        self.get(base, "/_status.json")
+        self.assertLess(time.time() - t0, 6)
+        req = urllib.request.Request(base + "/api/chat", headers={"Content-Type": "application/json"}, data=json.dumps(
+            {"model": "other", "stream": False, "messages": [{"role": "user", "content": "hi"}]}).encode())
+        def ask():
+            try: urllib.request.urlopen(req, timeout=40).close()
+            except Exception: pass
+        threading.Thread(target=ask, daemon=True).start()
+        time.sleep(0.5); t0 = time.time()
+        self.assertTrue(self.chat(base)["done"])
+        self.assertLess(time.time() - t0, 15)
 
     def test_a_key_that_is_not_one_line_stops_the_start_without_printing_it(self):
         gw, _ = self.gateway(self.serve(FakeLlama), {"url": "http://127.0.0.1:1", "key": "first-part\nsecond-part"})
