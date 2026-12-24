@@ -782,11 +782,43 @@ def router_models():
     return out
 
 
+def get_json(c, path, seconds):
+    """GET path on a fresh connection and parse the reply. A socket timeout covers one read only, so a timer
+    also closes the socket when the whole exchange takes longer than seconds."""
+    timer = None
+    try:
+        c.connect()
+        timer = threading.Timer(seconds, c.sock.shutdown, (socket.SHUT_RDWR,))
+        timer.daemon = True
+        timer.start()
+        c.request("GET", path)
+        r = c.getresponse()
+        if r.status != 200:
+            raise ValueError(f"{path} answered HTTP {r.status}")
+        return json.loads(r.read() or b"{}")
+    finally:
+        if timer:
+            timer.cancel()
+        c.close()
+
+
+def ollama_models(d):
+    """The models of an Ollama /api/tags or /api/ps reply. An entry without a text name is dropped."""
+    data = d.get("models") if isinstance(d, dict) else None
+    models = [m for m in data if isinstance(m, dict) and isinstance(m.get("name"), str)] if isinstance(data, list) else []
+    for m in models:
+        if not isinstance(m.get("size_vram", 0), (int, float)):
+            m["size_vram"] = 0
+        if not isinstance(m.get("details", {}), dict):
+            m["details"] = {}
+    return models
+
+
 def listed_models(d):
     """The models of a /v1/models reply. llama.cpp's router sends each status as an object; a plain string gets that shape too.
-    An entry that is not an object is dropped, and a status of any other type counts as none."""
+    An entry that is not an object with a text id is dropped, and a status of any other type counts as none."""
     data = d.get("data") if isinstance(d, dict) else None
-    models = [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+    models = [m for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)] if isinstance(data, list) else []
     for m in models:
         status = m.get("status")
         if isinstance(status, str):
@@ -798,14 +830,7 @@ def listed_models(d):
 
 def backend_models(b):
     """One backend's /v1/models list. A single-model server has no status, so a model it lists is loaded."""
-    c, r = b.request("GET", "/v1/models", None, {}, 10)
-    try:
-        if r.status != 200:
-            raise ValueError(f"model list HTTP {r.status}")
-        d = json.loads(r.read() or b"{}")
-    finally:
-        c.close()
-    models = listed_models(d)
+    models = listed_models(get_json(b.conn(10), "/v1/models", 10))
     if not b.router:
         for m in models:
             m.setdefault("status", {"value": "loaded"})
@@ -1084,12 +1109,7 @@ load();setInterval(load,5000);
 def _get_json(url, timeout=3, backend=None):
     try:
         c = backend.conn(timeout) if backend else http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
-        c.request("GET", url.path or "/")
-        r = c.getresponse()
-        try:
-            return json.loads(r.read() or b"{}") if r.status == 200 else None
-        finally:
-            c.close()
+        return get_json(c, url.path or "/", timeout)
     except Exception:
         return None
 
@@ -1121,9 +1141,9 @@ def backend_cards():
         base = f"http://{UP.hostname}:{UP.port or 80}"
         ps_raw = _get_json(urlparse(base + "/api/ps"))
         tags_raw = _get_json(urlparse(base + "/api/tags"))
-        ps = {m.get("name"): (m.get("size_vram") or 0) / 1e9 for m in (ps_raw or {}).get("models", [])}
+        ps = {m.get("name"): (m.get("size_vram") or 0) / 1e9 for m in ollama_models(ps_raw)}
         models = []
-        for m in (tags_raw or {}).get("models", []):
+        for m in ollama_models(tags_raw):
             loaded = m.get("name") in ps
             models.append({"name": m.get("name"), "active": loaded,
                            "state": f"{ps[m.get('name')]:.2f} GB in VRAM" if loaded
@@ -1564,8 +1584,7 @@ class H(BaseHTTPRequestHandler):
         """Ollama tags (when there is an upstream) plus the llama.cpp models, under the names clients ask for."""
         d = {"models": []}
         if UP.hostname:
-            c, r = upstream("GET", "/api/tags", None, {}, 30)
-            d = json.loads(r.read() or b"{}"); c.close()
+            d["models"] = ollama_models(get_json(ollama_conn(30), "/api/tags", 30))
         names = {m.get("model") or m.get("name") for m in d.get("models") or []}
         for m in self._llama_models():
             name = next((k for k, v in ROUTES.items() if v == m.get("id")), m.get("id"))
@@ -1578,8 +1597,7 @@ class H(BaseHTTPRequestHandler):
     def _merged_ps(self):
         d = {"models": []}
         if UP.hostname:
-            c, r = upstream("GET", "/api/ps", None, {}, 30)
-            d = json.loads(r.read() or b"{}"); c.close()
+            d["models"] = ollama_models(get_json(ollama_conn(30), "/api/ps", 30))
         loaded = {m.get("name") for m in d.get("models") or []}
         for m in self._llama_models():
             name = next((k for k, v in ROUTES.items() if v == m.get("id")), m.get("id"))
